@@ -1,24 +1,24 @@
 bl_info = {
     "name": "Apartment WiFi Map",
     "author": "Built with Claude",
-    "version": (0, 8, 0),
+    "version": (0, 9, 0),
     "blender": (5, 0, 0),
     "location": "3D View > Sidebar (N) > WiFi Map",
-    "description": "Live Wi-Fi heat map from phone position plus T-Mobile gateway signal",
+    "description": "Live Wi-Fi heat map from iPhone position and signal strength",
     "category": "3D View",
 }
 
 import collections
 import csv
-import json
+import http.server
 import math
 import os
 import random
+import re
 import socket
 import threading
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 
 import bpy
 import numpy as np
@@ -202,78 +202,58 @@ def position_worker(run_id, port):
             live.pos_status = f"Tracking {addr[0]}"
 
 
-class Gateway:
-    def __init__(self, host, password):
-        self.base = f"http://{host}/TMI/v1"
-        self.password = password
-        self.token = None
-        self.open = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
-
-    def call(self, path, body=None):
-        req = urllib.request.Request(self.base + path)
-        if body is not None:
-            req.data = json.dumps(body).encode()
-            req.add_header("Content-Type", "application/json")
-        if self.token:
-            req.add_header("Authorization", f"Bearer {self.token}")
-        with self.open(req, timeout=5) as r:
-            return json.loads(r.read() or b"{}")
-
-    def login(self):
-        self.token = None
-        reply = self.call("/auth/login", {"username": "admin", "password": self.password})
-        self.token = reply["auth"]["token"]
-
-    def signal_for(self, ip):
-        clients = self.call("/network/telemetry?get=clients").get("clients", {})
-        for band, devices in clients.items():
-            for d in devices if isinstance(devices, list) else []:
-                if d.get("ipv4") == ip and d.get("signal") is not None:
-                    return float(d["signal"]), band
-        return None
+def parse_rssi(path):
+    """'/-58' or '/?rssi=-58' -> -58.0. Anything else -> None."""
+    found = re.fullmatch(r"/(?:\?rssi=)?(-\d{1,3})(?:\.\d+)?", urllib.parse.unquote(path).strip())
+    value = float(found.group(1)) if found else 0.0
+    return value if -100 <= value <= -10 else None
 
 
-def signal_worker(run_id, host, password, manual_ip):
-    gw = Gateway(host, password)
-    live.sig_status = "Signing in to gateway..."
-    try:
-        gw.login()
-    except urllib.error.HTTPError as err:
-        # Stop here: repeated wrong passwords could lock the gateway.
-        live.sig_status = ("Gateway refused the password" if err.code in (401, 403)
-                           else f"Gateway sign-in error {err.code}")
-        return
-    except Exception as err:
-        live.sig_status = f"Can't reach gateway: {err}"
-        return
-    renewed = 0.0
-    while live.running and live.run_id == run_id:
-        began = time.time()
-        ip = manual_ip or live.phone_ip
-        if not ip:
-            live.sig_status = "Signed in. Waiting for phone's IP"
-        else:
-            try:
-                found = gw.signal_for(ip)
-                if found:
-                    with live.lock:
-                        live.signal = (*found, time.time())
-                    live.sig_status = f"Reading {ip} on {found[1]}"
-                else:
-                    live.sig_status = f"{ip} is not in the gateway's Wi-Fi list"
-            except urllib.error.HTTPError as err:
-                if err.code in (401, 403) and time.time() - renewed > 60:
-                    renewed = time.time()
-                    try:
-                        gw.login()
-                    except Exception:
-                        live.sig_status = "Gateway session ended. Press Start again"
-                        return
-                else:
-                    live.sig_status = f"Gateway error {err.code}"
-            except Exception as err:
-                live.sig_status = f"Gateway not answering: {err}"
-        time.sleep(max(0.1, 1.0 - (time.time() - began)))
+class SignalHandler(http.server.BaseHTTPRequestHandler):
+    """Receives the iPhone's own signal reading from a Shortcut."""
+    timeout = 5
+
+    def do_GET(self):
+        value = parse_rssi(self.path)
+        if value is not None:
+            with live.lock:
+                live.signal = (value, "phone", time.time())
+            live.sig_status = "Receiving from iPhone"
+        elif self.path != "/favicon.ico":
+            live.sig_status = "Shortcut sent no signal value"
+        body = b"OK" if value is not None else b"Send a signal value, for example /-58"
+        self.send_response(200 if value is not None else 400)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_POST = do_GET
+
+    def log_message(self, *args):
+        pass
+
+
+class SignalServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False     # on Windows, reuse would let two programs share the port
+
+
+def signal_worker(run_id, port):
+    for attempt in range(20):       # a previous run may need a moment to let go of the port
+        try:
+            server = SignalServer(("0.0.0.0", port), SignalHandler)
+            break
+        except OSError as err:
+            if attempt == 19 or live.run_id != run_id:
+                live.sig_status = f"Port {port} unavailable: {err}"
+                return
+            time.sleep(0.1)
+    server.timeout = 0.3
+    live.sig_status = "Waiting for Shortcut"
+    with server:
+        while live.running and live.run_id == run_id:
+            server.handle_request()
 
 
 # ---------------------------------------------------------------- simulation
@@ -633,10 +613,8 @@ class WifiMapSettings(bpy.types.PropertyGroup):
         ("FREED", "iPhone (FreeD)", "Live position from a FreeD tracker app")])
     show: EnumProperty(name="Show", items=[
         ("QUALITY", "Quality", "How smoothly the phone's data arrives"),
-        ("STRENGTH", "Strength", "Signal the gateway measures, in dBm")], update=lambda self, context: repaint())
+        ("STRENGTH", "Strength", "Signal the iPhone measures, in dBm")], update=lambda self, context: repaint())
     port: IntProperty(name="UDP port", default=40000, min=1024, max=65535)
-    gateway: StringProperty(name="Gateway", default="192.168.12.1")
-    phone_ip: StringProperty(name="Phone IP", description="Leave empty to detect it from the tracker app")
     sim_speed: FloatProperty(name="Walk speed", default=2.0, min=0.5, max=50)
     message: StringProperty()
     calibrated: BoolProperty()
@@ -706,7 +684,7 @@ class WIFIMAP_OT_start(bpy.types.Operator):
             self.report({"ERROR"}, "Build the apartment first")
             return {"CANCELLED"}
         add_markers(bpy.data.objects["Heat floor"].users_collection[0])
-        p, wm = context.scene.wifi_map, context.window_manager
+        p = context.scene.wifi_map
         stop()
         if live.source != p.position_source:    # never mix simulated and real readings
             live.samples.clear()
@@ -731,10 +709,8 @@ class WIFIMAP_OT_start(bpy.types.Operator):
             p.message = "Ready. Go to the front door and tap Start on the phone"
             threading.Thread(target=position_worker, daemon=True,
                              args=(live.run_id, p.port)).start()
-        if p.position_source == "FREED" and wm.wifi_map_password:
-            threading.Thread(target=signal_worker, daemon=True,
-                             args=(live.run_id, p.gateway.strip(), wm.wifi_map_password,
-                                   p.phone_ip.strip())).start()
+        if p.position_source == "FREED":
+            threading.Thread(target=signal_worker, daemon=True, args=(live.run_id, p.port + 1)).start()
         if not bpy.app.timers.is_registered(tick):
             bpy.app.timers.register(tick)
         return {"FINISHED"}
@@ -792,11 +768,6 @@ class WIFIMAP_PT_panel(bpy.types.Panel):
         if live.running:
             big.operator("wifimap.stop", icon="PAUSE")
         else:
-            if p.position_source == "FREED":
-                lay.label(text="Gateway admin password")
-                lay.prop(context.window_manager, "wifi_map_password", text="")
-                big = lay.column()
-                big.scale_y = 1.8
             big.operator("wifimap.start", icon="PLAY")
         info = lay.box().column(align=True)
         if p.message:
@@ -809,7 +780,7 @@ class WIFIMAP_PT_panel(bpy.types.Panel):
             info.label(text=line)
             info.separator()
         info.label(text=f"Position: {live.pos_status or 'off'}")
-        info.label(text=f"Strength: {live.sig_status or 'needs password'}")
+        info.label(text=f"Strength: {live.sig_status or 'off'}")
         count = len(live.samples) + len(live.current)
         now = []
         if "QUALITY" in live.latest:
@@ -837,10 +808,8 @@ class WIFIMAP_PT_panel(bpy.types.Panel):
         else:
             box.prop(p, "port")
             box.label(text=f"This PC: {lan_cache()}")
+            box.label(text=f"Shortcut port: {p.port + 1}")
         box.separator()
-        if p.position_source == "FREED":
-            box.prop(p, "gateway")
-            box.prop(p, "phone_ip")
         box.separator()
         box.operator("wifimap.build", icon="HOME")
         raw = live.raw
@@ -865,16 +834,12 @@ def register():
     for c in CLASSES:
         bpy.utils.register_class(c)
     bpy.types.Scene.wifi_map = PointerProperty(type=WifiMapSettings)
-    # Kept on the window manager and never saved into the .blend file.
-    bpy.types.WindowManager.wifi_map_password = StringProperty(
-        name="Admin password", subtype="PASSWORD", options={"SKIP_SAVE"})
 
 
 def unregister():
     stop()
     if bpy.app.timers.is_registered(tick):
         bpy.app.timers.unregister(tick)
-    del bpy.types.WindowManager.wifi_map_password
     del bpy.types.Scene.wifi_map
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)

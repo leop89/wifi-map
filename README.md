@@ -9,7 +9,7 @@ Drag to rotate, scroll or pinch to zoom, and press **Replay walk** to watch the 
 ## What it measures
 
 - **Connection quality:** how steadily the phone's position updates (30 a second) reach the PC. Long gaps show as red.
-- **Signal strength:** the level the Wi-Fi gateway reports for the phone, in dBm. Appears once a walk has recorded it.
+- **Signal strength:** the level the iPhone itself reports, in dBm, sent by an Apple Shortcut. Appears once a walk has recorded it.
 
 ## What's here
 
@@ -19,4 +19,4 @@ Drag to rotate, scroll or pinch to zoom, and press **Replay walk** to watch the 
 | `data/` | Raw readings: position in metres and the measured value |
 | `blender/apartment_wifi_map.py` | Blender 5 add-on that records a walk and colours the floor live |
 
-The add-on receives position from an iPhone app that sends FreeD tracking data. The gateway password is typed into Blender and is never saved.
+The add-on receives position from an iPhone app that sends FreeD tracking data. Signal strength comes from an Apple Shortcut that sends each reading to the PC.
