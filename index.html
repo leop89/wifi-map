@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Apartment Wi-Fi map</title><meta name="robots" content="noindex">
+<title>Apartment Wi-Fi map</title><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-xReQKHvZyfNbkBiEKw03Vdx9lpHg9ebX5FVwF6M3xGg=' 'sha256-97TfwHdgDMDVEl4CjJI72RlFgdAQPQYMYWIepE/ZesU='; style-src 'sha256-VR30Z4g2JscBln3+Ss9DA/V0CN7CMP7lweeHhWK1Tds='; connect-src 'self' https://api.github.com wss://broker.emqx.io:8084; base-uri 'none'; form-action 'none'"><meta name="referrer" content="no-referrer"><meta name="robots" content="noindex">
 <style>
 :root{--ink:#1c2b33;--soft:#5b6b73;--paper:#e9edec;--card:#fbfcfb;--line:#cfd7d6;--accent:#1f5fd0}
 *{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--paper);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden}
@@ -19,11 +19,11 @@ input{flex:1;min-width:60px;accent-color:var(--accent)}
 #rooms{position:fixed;right:20px;top:16px;background:var(--card);border:1px solid var(--line);border-radius:12px;font-size:14px}#rooms summary{cursor:pointer;font-weight:600;padding:9px 14px;min-height:40px}#rooms summary:focus-visible{outline:3px solid #8fb4ff;outline-offset:2px;border-radius:12px}
 #rooms table{border-collapse:collapse;margin:0 14px 10px}#rooms th{font-weight:600;text-align:left}#rooms thead th{color:var(--soft);font-size:12px}#rooms td{text-align:right;font-variant-numeric:tabular-nums}#rooms th,#rooms td{padding:3px 0 3px 14px;white-space:nowrap}#rooms th:first-child{padding-left:0}#rooms td:last-child{text-align:left}
 @media(max-width:760px){#rooms{right:auto;left:12px;top:auto;bottom:88px}}
-#live{display:flex;align-items:center;gap:8px;margin-top:12px;font-size:14px;color:var(--soft)}#live i{flex:none;width:9px;height:9px;border-radius:50%;background:#9aa8a8}#live.on{color:var(--ink);font-weight:600}#live.on i{background:#d3222a}
+#live{display:flex;align-items:center;gap:8px;margin-top:12px;font-size:14px;color:var(--soft)}#live i{flex:none;width:9px;height:9px;border-radius:50%;background:#9aa8a8}#live button{min-height:0;padding:3px 9px;font-size:12px;pointer-events:auto}#live.on{color:var(--ink);font-weight:600}#live.on i{background:#d3222a}
 @media(prefers-reduced-motion:no-preference){#live.on i{animation:beat 1.4s infinite}}@keyframes beat{50%{opacity:.25}}
 </style>
-<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.188.0/examples/jsm/"}}</script></head>
-<body><header><h1>Apartment Wi-Fi map</h1><p id="sub"></p><div class="key"><span id="lo"></span><span class="bar"></span><span id="hi"></span></div><label class="pick">Results <select id="pick"></select></label><div class="seg" id="seg" role="group" aria-label="What to show"><button data-k="strength">Signal strength</button><button data-k="quality">Connection quality</button></div><div id="live" role="status"><i></i><span id="livetext">Connecting for live updates…</span></div></header>
+<script type="importmap">{"imports":{"three":"./lib/three.module.js","three/addons/":"./lib/"}}</script></head>
+<body><header><h1>Apartment Wi-Fi map</h1><p id="sub"></p><div class="key"><span id="lo"></span><span class="bar"></span><span id="hi"></span></div><label class="pick">Results <select id="pick"></select></label><div class="seg" id="seg" role="group" aria-label="What to show"><button data-k="strength">Signal strength</button><button data-k="quality">Connection quality</button></div><div id="live" role="status"><i></i><span id="livetext">Connecting for live updates…</span><button id="forget" hidden title="Turn off live view in this browser">Forget link</button></div></header>
 <details id="rooms"><summary>By room</summary><table><thead><tr><th>Room</th><th>Average</th><th>Lowest</th><th></th></tr></thead><tbody id="roomrows"></tbody></table></details>
 <footer><button class="main" id="play">Replay walk</button><input id="time" type="range" min="0" step="1" aria-label="Position in the walk"><button id="view">Top view</button></footer>
 <div id="err">The 3D view couldn't load. Try another browser, or check that this one allows WebGL.</div>
@@ -45,7 +45,7 @@ function byRoom(){const m=new Map(D.names.filter(r=>r!=='Closet').map(r=>[r,[]])
 const about=()=>{byRoom();const i=INFO[L];$('sub').textContent=n.toLocaleString()+' '+i.what+(live?(live.test?' in a simulated test walk, not real data.':' in this walk.'):view==='all'?', from '+D.walks.filter(w=>w.layers[L].length).length+' walks around the apartment with a phone.':', from one walk around the apartment.');list();$('seg').hidden=!live&&!A.strength.length;$('lo').textContent=i.lo;$('hi').textContent=i.hi;for(const b of $('seg').children)b.setAttribute('aria-pressed',b.dataset.k===L)};
 about();
 let THREE,OrbitControls;
-try{THREE=await import('three');({OrbitControls}=await import('three/addons/controls/OrbitControls.js'))}catch(e){$('err').style.display='grid';throw e}
+try{THREE=await import('three');({OrbitControls}=await import('three/addons/OrbitControls.js'))}catch(e){$('err').style.display='grid';throw e}
 let R;try{R=new THREE.WebGLRenderer({antialias:true})}catch(e){$('err').style.display='grid';throw e}
 R.setPixelRatio(Math.min(devicePixelRatio,2));R.shadowMap.enabled=true;document.body.prepend(R.domElement);
 const S=new THREE.Scene();S.background=new THREE.Color('#e9edec');
@@ -90,8 +90,21 @@ frame();paint(n);const q=new THREE.Vector3();
 R.setAnimationLoop(t=>{const dt=Math.min(.1,(t-last)/1000);last=t;you.position.lerp(goal,1-Math.exp(-dt*6));if(playing){k+=dt*n/20;if(k>=n){set(n);stop()}else set(k)}
  const still=you.position.distanceToSquared(goal)<1e-6;if(!ctl.update()&&still&&!dirty)return;dirty=false;R.render(S,cam);window.drawn=(window.drawn||0)+1;      // nothing moved: save the battery
  for(const[e,p]of tags){q.copy(p).project(cam);e.style.transform=`translate(${(q.x+1)/2*innerWidth}px,${(1-q.y)/2*innerHeight}px) translate(-50%,-50%)`}});
-// live walks: Blender sends the walk so far about once a second through a public relay
-const RELAY='wss://broker.emqx.io:8084/mqtt',TOPIC='leop89-wifi-map/7c1e94d2ab60/walk';
+// Live walks are private: they arrive encrypted, and only the private link holds the key. It sits after the # in the
+// link, which browsers never send anywhere. It is then kept in this browser and taken out of the address bar.
+const RELAY='wss://broker.emqx.io:8084/mqtt',STORE='wifi-live-key';
+let secret=/^#live=([\w-]{43})$/.exec(location.hash)?.[1];
+if(window.self!==window.top)secret=null;else try{if(secret){localStorage.setItem(STORE,secret);history.replaceState(null,'',location.pathname+location.search)}else secret=localStorage.getItem(STORE)}catch{}
+addEventListener('hashchange',()=>{if(location.hash.startsWith('#live='))location.reload()});
+$('forget').hidden=!secret;$('forget').onclick=()=>{try{localStorage.removeItem(STORE)}catch{}location.replace(location.pathname)};
+async function unlock(){
+ const raw=Uint8Array.from(atob(secret.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0)),H={name:'HMAC',hash:'SHA-256'},C=crypto.subtle;
+ const main=await C.importKey('raw',raw,H,false,['sign']),part=async u=>new Uint8Array(await C.sign('HMAC',main,new TextEncoder().encode('apartment-wifi-map/'+u)));
+ const enc=await C.importKey('raw',await part('encrypt'),'AES-CTR',false,['decrypt']),mac=await C.importKey('raw',await part('sign'),H,false,['verify']);
+ return{topic:'wm/'+[...await part('topic')].map(b=>b.toString(16).padStart(2,'0')).join('').slice(0,32),
+  async open(b){b=new Uint8Array(b);if(b.length<49||b[0]!==2)return;const body=b.subarray(0,-32);
+   if(!await C.verify('HMAC',mac,b.subarray(-32),body))return;      // not from Blender: ignore it
+   return JSON.parse(new TextDecoder().decode(await C.decrypt({name:'AES-CTR',counter:b.subarray(1,17),length:128},enc,body.subarray(17))))}}}
 const num=(v,a,b)=>typeof v==='number'&&v>=a&&v<=b,say=(t,on)=>{$('livetext').textContent=t;$('live').classList.toggle('on',!!on)};
 const idle='Not live. Updates by itself during a walk.';
 let heard=0;
@@ -112,17 +125,20 @@ function onWalk(m){
  const now=[num(m.q,0,100)&&'quality '+m.q+'%',num(m.s,-120,-5)&&m.s+' dBm'].filter(Boolean).join(', ');
  say(!on?'Walk finished':m.state==='walking'?(LV.test?'Live test':'Live now')+(now?': '+now:''):m.state==='lining up'?'Live: finding the hallway, the map fills in shortly':'Live: waiting for the phone to start',on)}
 setInterval(()=>{if(LV&&LV.on&&Date.now()-heard>12000){LV.on=false;show();say('The live walk went quiet')}},2000);
-const sc=document.createElement('script');sc.src='https://cdn.jsdelivr.net/npm/mqtt@5.18.1/dist/mqtt.min.js';sc.crossOrigin='anonymous';sc.integrity='sha384-gf4djWDygxMaQPbjYqXMQ5debULwSwvKASjpxbwePfeJXOWp/h4naSWT4LEX5FwM';
+if(!secret)say('Saved walks. Live view needs the private link.');
+else unlock().then(({topic,open})=>{const sc=document.createElement('script');sc.src='lib/mqtt.min.js';
 sc.onerror=()=>say('Live updates are unavailable. Showing the saved map.');
 sc.onload=()=>{
  // A connection can die without the browser noticing, so the page sends itself a tiny echo through the relay
  // and starts a new connection when neither the echo nor a walk has arrived for a while.
- const me=Math.random().toString(16).slice(2),ECHO=TOPIC+'/echo/'+me;let c,seen=0;
- const open=()=>{if(c)c.end(true);seen=Date.now();const k=c=mqtt.connect(RELAY,{clientId:'aptview'+Math.random().toString(16).slice(2),reconnectPeriod:4000,keepalive:20,queueQoSZero:false});
-  k.on('connect',()=>{k.subscribe([TOPIC,ECHO]);if(!LV)say(idle)});k.on('close',()=>{if(k===c&&!LV)say('Live updates disconnected, retrying…')});k.on('error',()=>{});
-  k.on('message',(t,b)=>{if(k!==c)return;seen=Date.now();if(t===ECHO||b.length>300000)return;let m;try{m=JSON.parse(b.toString())}catch{return}onWalk(m)})};
- const check=()=>{if(Date.now()-seen>25000)open();else if(c.connected)c.publish(ECHO,'1')};
- open();setInterval(check,8000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)check()});addEventListener('online',open)};document.head.append(sc);
+ const id=()=>[...crypto.getRandomValues(new Uint8Array(10))].map(b=>b.toString(16).padStart(2,'0')).join(''),ECHO='wm/'+id();let c,seen=0,newest=0,busy=0,line=Promise.resolve();
+ const take=async b=>{const m=await open(b);if(!m||typeof m.t!=='number'||m.t<=newest)return;      // seen before: a replay
+  if(Math.abs(Date.now()-m.t)>3e5)return LV||say("Old live data ignored. Is this device's clock right?");newest=m.t;onWalk(m)};
+ const join=()=>{if(c)c.end(true);seen=Date.now();const k=c=mqtt.connect(RELAY,{clientId:id(),reconnectPeriod:4000,keepalive:20,queueQoSZero:false,timerVariant:'native'});
+  k.on('connect',()=>{k.subscribe([topic,ECHO]);if(!LV)say(idle)});k.on('close',()=>{if(k===c&&!LV)say('Live updates disconnected, retrying…')});k.on('error',()=>{});
+  k.on('message',(t,b)=>{if(k!==c)return;seen=Date.now();if(t!==topic||b.length>300000||busy>8)return;busy++;line=line.then(()=>take(b)).catch(()=>{}).finally(()=>busy--)})};
+ const check=()=>{if(Date.now()-seen>25000)join();else if(c.connected)c.publish(ECHO,'1')};
+ join();setInterval(check,8000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)check()});addEventListener('online',join)};document.head.append(sc)}).catch(()=>say('This private link is damaged. Showing the saved map.'));
 // Walks added to data/ on GitHub since this page was built. Uploading the file there is enough to see it here.
 const REPO='leop89/wifi-map';
 function readWalk(name,text){const m=/^wifi_walk_(\d{4})-(\d\d)-(\d\d)_(\d\d)(\d\d)(\d\d)?\.csv$/.exec(name);if(!m)return;

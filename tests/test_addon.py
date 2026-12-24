@@ -1,4 +1,4 @@
-"""Run with: pip install bpy numpy, then python tests/test_addon.py"""
+"""Run with: pip install bpy numpy cryptography, then python tests/test_addon.py"""
 import json, math, socket, sys, threading, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import bpy
@@ -152,4 +152,19 @@ except RuntimeError: pass
 bpy.ops.wifimap.stop(); assert L.saved
 bpy.ops.wifimap.start(); L.started="open"; record(4); bpy.ops.wm.open_mainfile(filepath=d+"/a.blend"); print("opening a file mid-walk: running",L.running,"rows kept",saved("open")); assert not L.running and saved("open")==4
 assert len(m.ROOM_NAMES)==len(m.ROOMS)
+# 6. privacy. NIST SP 800-38A F.5.5 (AES-256-CTR), then the library everyone uses, at awkward lengths
+k=bytes.fromhex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4"); c0=bytes.fromhex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")
+text=bytes.fromhex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710")
+assert m.aes_ctr(k,c0,text).hex()=="601ec313775789a5b7a7f504bbf3d228f443e3ca4d62b59aca84e990cacaf5c52b0930daa23de94ce87017ba2d84988ddfc9c58db67aada613c2dd08457941a6"
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+for n in (0,1,15,16,17,1000,30001):
+    k,c,x=os.urandom(32),(b"\xff"*15+b"\xf0" if n==1000 else os.urandom(16)),os.urandom(n); assert m.aes_ctr(k,c,x)==Cipher(algorithms.AES(k),modes.CTR(c)).encryptor().update(x), n
+t0=time.time(); sealed=m.seal(k,b"x"*30000); print("encrypting a full walk takes ms",round((time.time()-t0)*1000,1))
+assert m.seal(k,b"same")!=m.seal(k,b"same") and b"xxxx" not in sealed
+m.key_file=lambda: d+"/k"; a=m.live_key(); assert len(a)==32 and m.live_key()==a and m.live_key(new=True)!=a and m.live_key()!=a
+assert a.hex() not in m.topic_of(a) and len(m.private_link(a).split("#live=")[1])==43
+# only the phone being tracked, and only from inside the home
+L.raw=None; L.phone_ip=""; assert m.from_phone("192.168.1.5") and not m.from_phone("8.8.8.8") and not m.from_phone("x")
+L.raw=(0,0,0,time.time()); L.phone_ip="192.168.1.5"; assert m.from_phone("192.168.1.5") and not m.from_phone("192.168.1.6")
+L.raw=(0,0,0,time.time()-11); assert m.from_phone("192.168.1.6"); L.raw=None; L.phone_ip=""
 m.unregister(); print("ALL OK")

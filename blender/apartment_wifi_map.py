@@ -1,21 +1,26 @@
 bl_info = {
     "name": "Apartment WiFi Map",
     "author": "Built with Claude",
-    "version": (1, 2, 0),
+    "version": (1, 3, 0),
     "blender": (5, 0, 0),
     "location": "3D View > Sidebar (N) > WiFi Map",
     "description": "Live Wi-Fi heat map from iPhone position and signal strength",
     "category": "3D View",
 }
 
+import base64
 import collections
 import csv
+import hashlib
+import hmac
 import http.server
+import ipaddress
 import json
 import math
 import os
 import random
 import re
+import secrets
 import socket
 import ssl
 import threading
@@ -38,8 +43,8 @@ COLL = "Apartment"
 STRONG, WEAK = -35.0, -80.0      # dBm at the green and red ends of the scale
 CELL = 0.15                      # heat map cell size, metres
 REACH = 0.7                      # how far one reading spreads, metres
-RELAY = ("broker.emqx.io", 8883)  # free public relay the web page listens to, over TLS
-TOPIC = "leop89-wifi-map/7c1e94d2ab60/walk"      # must match the web page
+RELAY = ("broker.emqx.io", 8883)  # free public relay. It only ever sees encrypted data
+PAGE = "https://leop89.github.io/wifi-map/"
 STALE = 3.0                      # ignore position/signal older than this, seconds
 
 # ---------------------------------------------------------------- layout
@@ -162,6 +167,18 @@ def link_quality(now, window=1.5):
     return 100 * max(0.0, min(1.0, 1 - math.log(max(worst, 0.06) / 0.06) / math.log(1 / 0.06)))
 
 
+def from_phone(address):
+    """Only devices at home may send readings and, while a phone is being tracked, only that phone."""
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if not ip.is_private:
+        return False
+    raw = live.raw
+    return not (live.phone_ip and raw and time.time() - raw[3] < 10) or address == live.phone_ip
+
+
 def position_worker(run_id, port):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     for attempt in range(20):    # a previous run may need a moment to let go of the port
@@ -186,6 +203,8 @@ def position_worker(run_id, port):
                     live.pos_status = "Phone stopped sending"
                 continue
             except OSError:
+                continue
+            if not from_phone(addr[0]):
                 continue
             p = parse_freed(data)
             if p is None:
@@ -226,6 +245,7 @@ def parse_rssi(path):
 class SignalHandler(http.server.BaseHTTPRequestHandler):
     """Receives the iPhone's own signal reading from a Shortcut."""
     timeout = 5
+    server_version, sys_version = "WiFiMap", ""      # don't tell strangers what runs here
 
     def do_GET(self):
         value = parse_rssi(self.path)
@@ -242,8 +262,6 @@ class SignalHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    do_POST = do_GET
-
     def log_message(self, *args):
         pass
 
@@ -251,6 +269,9 @@ class SignalHandler(http.server.BaseHTTPRequestHandler):
 class SignalServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False     # on Windows, reuse would let two programs share the port
+
+    def verify_request(self, request, client_address):
+        return from_phone(client_address[0])
 
 
 def signal_worker(run_id, port):
@@ -469,11 +490,102 @@ def tls_context():
     return ctx
 
 
+# Live walks are encrypted before they leave this PC. The key is random, lives in Blender's own settings folder
+# and travels only inside the private link, after the #, which browsers never send to a server.
+def _aes_tables():
+    exp, log, x = [0] * 512, [0] * 256, 1
+    for i in range(255):
+        exp[i], log[x] = x, i
+        x ^= (x << 1) ^ (0x11B if x & 0x80 else 0)
+        x &= 0xFF
+    exp[255:510] = exp[:255]
+    box = [0] * 256
+    for v in range(256):
+        b = exp[255 - log[v]] if v else 0
+        r = b
+        for k in range(1, 5):
+            r ^= ((b << k) | (b >> (8 - k))) & 0xFF
+        box[v] = r ^ 0x63
+    double = [((v << 1) ^ (0x1B if v & 0x80 else 0)) & 0xFF for v in range(256)]
+    return np.array(box, np.uint8), np.array(double, np.uint8)
+
+
+_SBOX, _DOUBLE = _aes_tables()
+_SHIFT = np.array([0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11])
+
+
+def aes_ctr(key, start, data):
+    """AES-256 in counter mode, as in NIST SP 800-38A. Blender ships no cryptography library."""
+    words, rcon = [list(key[i:i + 4]) for i in range(0, 32, 4)], 1
+    for i in range(8, 60):
+        w = list(words[-1])
+        if i % 8 == 0:
+            w = [int(_SBOX[b]) for b in w[1:] + w[:1]]
+            w[0] ^= rcon
+            rcon <<= 1
+        elif i % 8 == 4:
+            w = [int(_SBOX[b]) for b in w]
+        words.append([a ^ b for a, b in zip(words[i - 8], w)])
+    keys = np.array(words, np.uint8).reshape(15, 16)
+    n, first = (len(data) + 15) // 16, int.from_bytes(start, "big")
+    s = np.frombuffer(b"".join(((first + i) % (1 << 128)).to_bytes(16, "big") for i in range(n)), np.uint8).reshape(n, 16)
+    s = s ^ keys[0]
+    for r in range(1, 15):
+        s = _SBOX[s][:, _SHIFT]
+        if r < 14:
+            c = s.reshape(n, 4, 4)
+            after = np.roll(c, -1, axis=2)
+            s = (_DOUBLE[c] ^ _DOUBLE[after] ^ after ^ np.roll(c, -2, axis=2) ^ np.roll(c, -3, axis=2)).reshape(n, 16)
+        s = s ^ keys[r]
+    return (np.frombuffer(data, np.uint8) ^ s.reshape(-1)[:len(data)]).tobytes()
+
+
+def derive(key, use):
+    return hmac.new(key, f"apartment-wifi-map/{use}".encode(), hashlib.sha256).digest()
+
+
+def seal(key, message):
+    """Encrypt, then sign, so nobody without the link can read, change or invent a message."""
+    start = secrets.token_bytes(16)
+    body = b"\x02" + start + aes_ctr(derive(key, "encrypt"), start, message)
+    return body + hmac.new(derive(key, "sign"), body, hashlib.sha256).digest()
+
+
+def topic_of(key):
+    return "wm/" + derive(key, "topic").hex()[:32]
+
+
+def key_file():
+    return os.path.join(bpy.utils.user_resource("CONFIG", create=True), "apartment_wifi_map.key")
+
+
+def live_key(new=False):
+    """This PC's key. Made on first use; a new one turns off every link given out before."""
+    path = key_file()
+    if not new:
+        try:
+            with open(path, "rb") as f:
+                key = f.read()
+            if len(key) == 32:
+                return key
+        except FileNotFoundError:
+            pass
+    key = secrets.token_bytes(32)
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600), "wb") as f:
+        f.write(key)
+    return key
+
+
+def private_link(key):
+    return PAGE + "#live=" + base64.urlsafe_b64encode(key).decode().rstrip("=")
+
+
 class Broadcast(threading.Thread):
     """Sends the newest state of the walk to the relay (MQTT 3.1.1, send only). No bpy use here."""
 
-    def __init__(self):
+    def __init__(self, key):
         super().__init__(daemon=True)
+        self.key, self.topic = key, topic_of(key)
         self.status = "connecting"
         self.fresh = threading.Condition()
         self.state, self.last = None, False
@@ -490,7 +602,7 @@ class Broadcast(threading.Thread):
         try:
             s = tls_context().wrap_socket(raw, server_hostname=RELAY[0])
             s.sendall(mqtt_packet(0x10, mqtt_text("MQTT") + bytes([4, 2, 0, 60])
-                                  + mqtt_text(f"aptwifi{random.getrandbits(48):x}")))
+                                  + mqtt_text(secrets.token_hex(10))))
             ack = b""
             while len(ack) < 4:
                 got = s.recv(4 - len(ack))
@@ -518,8 +630,9 @@ class Broadcast(threading.Thread):
             try:
                 if sock is None:
                     sock = self.connect()
-                sock.sendall(mqtt_packet(0x30, mqtt_text(TOPIC) + json.dumps(state, separators=(",", ":")).encode()))
-                self.status = "live"
+                sock.sendall(mqtt_packet(0x30, mqtt_text(self.topic) + seal(self.key, json.dumps(
+                    {**state, "t": int(time.time() * 1000)}, separators=(",", ":")).encode())))
+                self.status = "live, encrypted"
             except OSError as err:
                 self.status = f"no connection, retrying ({type(err).__name__})"
                 if sock:
@@ -890,7 +1003,7 @@ def stop():
 def lan_ip():
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("192.168.12.1", 80))   # picks a route; sends nothing
+            s.connect(("192.0.2.1", 80))      # reserved address: picks a route, sends nothing
             return s.getsockname()[0]
     except OSError:
         return "unknown"
@@ -908,8 +1021,9 @@ class WifiMapSettings(bpy.types.PropertyGroup):
     sim_speed: FloatProperty(name="Walk speed", default=2.0, min=0.5, max=50)
     message: StringProperty()
     calibrated: BoolProperty()
-    share: BoolProperty(name="Show live on web page", default=True,
-                        description="Anyone with the page link sees your position and the map while you walk")
+    share: BoolProperty(name="Share live on private link", default=True,
+                        description="People with your private link see your position and the map while you walk. "
+                                    "Nobody else can, including the relay that passes it on")
     show_settings: BoolProperty(name="Settings")
 
 
@@ -1007,10 +1121,39 @@ class WIFIMAP_OT_start(bpy.types.Operator):
             threading.Thread(target=signal_worker, daemon=True, args=(live.run_id, p.port + 1)).start()
         live.web_at = live.web_full = 0.0
         if p.share:
-            live.web = Broadcast()
+            live.web = Broadcast(live_key())
             live.web.start()
         if not bpy.app.timers.is_registered(tick):
             bpy.app.timers.register(tick)
+        return {"FINISHED"}
+
+
+class WIFIMAP_OT_link(bpy.types.Operator):
+    bl_idname = "wifimap.link"
+    bl_label = "Copy private link"
+    bl_description = "Copy the link for watching walks live. Give it only to people you trust"
+
+    def execute(self, context):
+        context.window_manager.clipboard = private_link(live_key())
+        self.report({"INFO"}, "Private link copied. Paste it in a message to yourself")
+        return {"FINISHED"}
+
+
+class WIFIMAP_OT_new_link(bpy.types.Operator):
+    bl_idname = "wifimap.new_link"
+    bl_label = "New private link"
+    bl_description = "Make a new link. Everyone using the old one stops seeing walks"
+
+    @classmethod
+    def poll(cls, context):
+        return not live.running
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event)
+
+    def execute(self, context):
+        context.window_manager.clipboard = private_link(live_key(new=True))
+        self.report({"INFO"}, "Old link turned off. New link copied")
         return {"FINISHED"}
 
 
@@ -1084,7 +1227,7 @@ class WIFIMAP_PT_panel(bpy.types.Panel):
             info.separator()
         info.label(text=f"Position: {live.pos_status or 'off'}")
         info.label(text=f"Strength: {live.sig_status or 'off'}")
-        info.label(text=f"Web page: {live.web.status if live.web else 'off'}")
+        info.label(text=f"Live link: {live.web.status if live.web else 'off'}")
         count = len(live.samples) + len(live.current)
         now = []
         if "QUALITY" in live.latest:
@@ -1099,6 +1242,9 @@ class WIFIMAP_PT_panel(bpy.types.Panel):
         tick_box = lay.row()
         tick_box.enabled = not live.running
         tick_box.prop(p, "share")
+        links = lay.row(align=True)
+        links.operator("wifimap.link", icon="COPYDOWN")
+        links.operator("wifimap.new_link", text="", icon="FILE_REFRESH")
         row = lay.row(align=True)
         row.enabled = bool(count)
         row.operator("wifimap.save")
@@ -1136,6 +1282,7 @@ def lan_cache():
 
 
 CLASSES = (WifiMapSettings, WIFIMAP_OT_build, WIFIMAP_OT_scan, WIFIMAP_OT_start, WIFIMAP_OT_stop,
+           WIFIMAP_OT_link, WIFIMAP_OT_new_link,
            WIFIMAP_OT_clear, WIFIMAP_OT_save, WIFIMAP_PT_panel)
 
 

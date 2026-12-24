@@ -2,7 +2,7 @@
 
 To add a walk: copy its wifi_walk_*.csv into data/ and run  python page/build.py
 """
-import csv, datetime, json, math, pathlib, re
+import base64, csv, datetime, hashlib, json, math, pathlib, re
 
 here = pathlib.Path(__file__).resolve().parent
 root = here.parent
@@ -34,6 +34,23 @@ def read(path):
                 layers=dict(quality=[v for q in quality for v in q], strength=[v for q in strength for v in q]))
 
 
-walks = [read(f) for f in sorted((root / "data").glob("wifi_walk_*.csv"))]
-page = (here / "template.html").read_text(encoding="utf-8")
-(root / "index.html").write_text(page.replace("/*DATA*/null", json.dumps({**layout, "walks": walks}, separators=(",", ":"))), encoding="utf-8")
+def lock(page, relay="wss://broker.emqx.io:8084"):
+    """Allow only this page's own code, by fingerprint, and the two addresses it needs. Browsers then refuse
+    everything else: ads, trackers, pop-up scripts, frames, and anything slipped into the page later."""
+    def prints(tag):
+        found = re.findall(rf"<{tag}\b[^>]*>(.*?)</{tag}>", page, re.S)
+        return " ".join("'sha256-" + base64.b64encode(hashlib.sha256(t.encode()).digest()).decode() + "'" for t in found)
+    rules = (f"default-src 'none'; script-src 'self' {prints('script')}; style-src {prints('style')}; "
+             f"connect-src 'self' https://api.github.com {relay}; base-uri 'none'; form-action 'none'")
+    return re.sub(r'(http-equiv="Content-Security-Policy" content=")[^"]*', lambda m: m[1] + rules, page, count=1)
+
+
+def main():
+    walks = [read(f) for f in sorted((root / "data").glob("wifi_walk_*.csv"))]
+    page = (here / "template.html").read_text(encoding="utf-8")
+    page = page.replace("/*DATA*/null", json.dumps({**layout, "walks": walks}, separators=(",", ":")))
+    (root / "index.html").write_bytes(lock(page).encode())        # bytes, so Windows can't change the line ends
+
+
+if __name__ == "__main__":
+    main()
