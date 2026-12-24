@@ -8,7 +8,9 @@ from playwright.sync_api import sync_playwright
 
 here = pathlib.Path(__file__).resolve().parent
 relay = subprocess.Popen(["node", "relay.js"], cwd=here, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
-port = relay.stdout.readline().strip()
+port, plain = map(int, relay.stdout.readline().split())
+island = subprocess.Popen(["node", "relay.js"], cwd=here, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+_, island_plain = map(int, island.stdout.readline().split())       # a second relay server that doesn't talk to the first
 sys.path[:0] = [str(here.parent / "page"), str(here.parent / "blender")]
 import build
 import apartment_wifi_map as addon        # the page must understand what the add-on really sends
@@ -204,6 +206,25 @@ with sync_playwright() as p:
     see("odd values do no harm", "Live: finding", "Live walk", S)
     send("finished")
 
+    # the add-on's own sender: two servers that don't pass messages on, with the page on just one of them
+    class NoTLS:
+        wrap_socket = staticmethod(lambda sock, server_hostname: sock)
+    addon.tls_context = NoTLS
+    for servers in ([("127.0.0.1", island_plain), ("127.0.0.1", plain)], [("127.0.0.1", plain), ("127.0.0.1", 9)]):
+        addon.relay_servers = lambda: servers
+        web = addon.Broadcast(KEY)
+        web.start()
+        walk = f"w{servers[1][1]}"
+        for i in range(30):
+            web.give(dict(v=1, walk=walk, state="walking", q=90 + i % 9, pos=[2, 6], **({} if i % 2 else dict(pts=dict(quality=[2, 6, 98] * (i + 1), strength=[2, 6, -50])))))
+            time.sleep(.1)
+        see("reaches the page whichever server it is on: " + web.status, "Live now", "Live walk", S)
+        assert web.status == ("live, encrypted" if servers[1][1] != 9 else "live on 1 of 2 relay servers"), web.status
+        web.give(dict(v=1, walk=walk, state="finished"), last=True)
+        see("and it ends", "Walk finished", "Walk just finished", S)
+    until("() => true")
+    assert web.senders[0].done and web.senders[0].state is None
+
     relay.stdin.write("mute\n")
     g.wait_for_timeout(1000)
     send("lining up")
@@ -219,4 +240,5 @@ with sync_playwright() as p:
     assert not errors, errors
     browser.close()
 relay.stdin.close()
+island.stdin.close()
 print("ALL OK")

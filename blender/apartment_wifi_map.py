@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Apartment WiFi Map",
     "author": "Built with Claude",
-    "version": (1, 4, 0),
+    "version": (1, 4, 1),
     "blender": (5, 0, 0),
     "location": "3D View > Sidebar (N) > WiFi Map",
     "description": "Live Wi-Fi heat map from iPhone position and signal strength",
@@ -618,44 +618,79 @@ def private_link(key):
     return PAGE + "#live=" + base64.urlsafe_b64encode(key).decode().rstrip("=")
 
 
-class Broadcast(threading.Thread):
-    """Sends the newest state of the walk to the relay (MQTT 3.1.1, send only). No bpy use here."""
+def relay_servers():
+    """The relay is several servers that don't always pass messages on to each other, and a viewer may be on any of them."""
+    found = socket.getaddrinfo(*RELAY, socket.AF_INET, socket.SOCK_STREAM)
+    return sorted({a[4] for a in found})[:4]
 
-    def __init__(self, key):
+
+def read_exactly(s, n):
+    data = b""
+    while len(data) < n:
+        got = s.recv(n - len(data))
+        if not got:
+            raise OSError("relay closed the connection")
+        data += got
+    return data
+
+
+def read_packet(s):
+    kind, size, shift = read_exactly(s, 1)[0], 0, 0
+    while True:
+        digit = read_exactly(s, 1)[0]
+        size |= (digit & 127) << shift
+        shift += 7
+        if not digit & 128:
+            break
+        if shift > 21:
+            raise OSError("relay sent nonsense")
+    if size > 65536:
+        raise OSError("relay sent too much")
+    return kind, read_exactly(s, size)
+
+
+def merge(old, new):
+    """The newest state, but never without readings that haven't gone out yet."""
+    return {**new, "pts": old["pts"]} if old and "pts" in old and "pts" not in new else new
+
+
+class Sender(threading.Thread):
+    """Keeps one relay server up to date (MQTT 3.1.1) and waits for it to confirm each message. No bpy use here."""
+
+    def __init__(self, key, server):
         super().__init__(daemon=True)
-        self.key, self.topic = key, topic_of(key)
-        self.status = "connecting"
+        self.key, self.server = key, server
+        self.ok, self.done = False, False
         self.fresh = threading.Condition()
         self.state, self.last = None, False
 
     def give(self, state, last=False):
         with self.fresh:
-            if self.state and "pts" in self.state and "pts" not in state:
-                state = {**state, "pts": self.state["pts"]}      # never drop unsent readings
-            self.state, self.last = state, self.last or last
+            self.state, self.last = merge(self.state, state), self.last or last
             self.fresh.notify()
 
     def connect(self):
-        raw = socket.create_connection(RELAY, timeout=8)
+        raw = socket.create_connection(self.server, timeout=8)
         try:
             s = tls_context().wrap_socket(raw, server_hostname=RELAY[0])
-            s.sendall(mqtt_packet(0x10, mqtt_text("MQTT") + bytes([4, 2, 0, 60])
-                                  + mqtt_text(secrets.token_hex(10))))
-            ack = b""
-            while len(ack) < 4:
-                got = s.recv(4 - len(ack))
-                if not got:
-                    raise OSError("relay closed the connection")
-                ack += got
-            if ack[0] != 0x20 or ack[3]:
+            s.sendall(mqtt_packet(0x10, mqtt_text("MQTT") + bytes([4, 2, 0, 60]) + mqtt_text(secrets.token_hex(10))))
+            kind, body = read_packet(s)
+            if kind != 0x20 or len(body) != 2 or body[1]:
                 raise OSError("relay refused the connection")
             return s
         except BaseException:
             raw.close()
             raise
 
+    def send(self, s, number, state):
+        mark = number.to_bytes(2, "big")
+        s.sendall(mqtt_packet(0x32, mqtt_text(topic_of(self.key)) + mark
+                              + seal(self.key, json.dumps(state, separators=(",", ":")).encode())))
+        while read_packet(s) != (0x40, mark):       # its receipt; silence times out and starts over
+            pass
+
     def run(self):
-        sock, give_up = None, None
+        sock, give_up, number = None, None, 0
         while True:
             with self.fresh:
                 if self.state is None:
@@ -668,27 +703,72 @@ class Broadcast(threading.Thread):
             try:
                 if sock is None:
                     sock = self.connect()
-                sock.sendall(mqtt_packet(0x30, mqtt_text(self.topic) + seal(self.key, json.dumps(
-                    {**state, "t": int(time.time() * 1000)}, separators=(",", ":")).encode())))
-                self.status = "live, encrypted"
-            except OSError as err:
-                self.status = f"no connection, retrying ({type(err).__name__})"
+                number = number % 65535 + 1
+                self.send(sock, number, state)
+                self.ok = True
+            except OSError:
+                self.ok = False
                 if sock:
                     sock.close()
                 sock = None
                 give_up = give_up or (time.time() + 20 if last else None)
                 if give_up and time.time() > give_up:
                     break
-                with self.fresh:                   # keep it, unless something newer arrived
-                    self.state = self.state or state
+                with self.fresh:                    # keep it, but let anything newer win
+                    self.state = merge(state, self.state) if self.state else state
                 time.sleep(2)
-        self.status = "off"
+        self.done = True
         if sock:
             try:
                 sock.sendall(b"\xe0\x00")
                 sock.close()
             except OSError:
                 pass
+
+
+class Broadcast:
+    """Shares one walk through every relay server."""
+
+    def __init__(self, key):
+        self.key, self.senders = key, []
+        self.lock = threading.Lock()
+        self.state, self.last, self.time = None, False, 0
+
+    def start(self):
+        threading.Thread(target=self.open, daemon=True).start()
+
+    def open(self):
+        while not self.last or self.state:
+            try:
+                servers = relay_servers()
+                break
+            except OSError:                         # no internet yet
+                if self.last:
+                    return
+                time.sleep(3)
+        else:
+            return
+        with self.lock:
+            self.senders = [Sender(self.key, server) for server in servers]
+            for s in self.senders:
+                if self.state:
+                    s.give(self.state, self.last)
+                s.start()
+
+    def give(self, state, last=False):
+        with self.lock:
+            self.time = max(int(time.time() * 1000), self.time + 1)
+            state = {**state, "t": self.time}       # the same on every server, so a viewer never counts one twice
+            self.state, self.last = merge(self.state, state), self.last or last
+            for s in self.senders:
+                s.give(state, last)
+
+    @property
+    def status(self):
+        ok, total = sum(s.ok for s in self.senders), len(self.senders)
+        if not ok:
+            return "connecting, nothing sent yet"
+        return "live, encrypted" if ok == total else f"live on {ok} of {total} relay servers"
 
 
 def share(p, state, pos=None, last=False):
