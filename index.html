@@ -20,7 +20,7 @@ input{flex:1;min-width:60px;accent-color:var(--accent)}
 @media(prefers-reduced-motion:no-preference){#live.on i{animation:beat 1.4s infinite}}@keyframes beat{50%{opacity:.25}}
 </style>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.188.0/examples/jsm/"}}</script></head>
-<body><header><h1>Apartment Wi-Fi map</h1><p id="sub"></p><div class="key"><span id="lo"></span><span class="bar"></span><span id="hi"></span></div><label class="pick">Results <select id="pick"></select></label><div class="seg" id="seg" role="group" aria-label="What to show"><button data-k="quality">Connection quality</button><button data-k="strength">Signal strength</button></div><div id="live" role="status"><i></i><span id="livetext">Connecting for live updates…</span></div></header>
+<body><header><h1>Apartment Wi-Fi map</h1><p id="sub"></p><div class="key"><span id="lo"></span><span class="bar"></span><span id="hi"></span></div><label class="pick">Results <select id="pick"></select></label><div class="seg" id="seg" role="group" aria-label="What to show"><button data-k="strength">Signal strength</button><button data-k="quality">Connection quality</button></div><div id="live" role="status"><i></i><span id="livetext">Connecting for live updates…</span></div></header>
 <footer><button class="main" id="play">Replay walk</button><input id="time" type="range" min="0" step="1" aria-label="Position in the walk"><button id="view">Top view</button></footer>
 <div id="err">The 3D view couldn't load. Try another browser, or check that this one allows WebGL.</div>
 <script type="module">
@@ -28,7 +28,8 @@ const D={"size":[7.6,10.1],"walls":[[0.0,0.0,4.85,0.0,0.12],[0.0,0.0,0.0,4.62,0.
 const INFO={quality:{lo:'Dropping out',hi:'Smooth',a:0,b:100,what:'readings of how smoothly data arrived'},strength:{lo:'Weak, -80 dBm',hi:'Strong, -35 dBm',a:-80,b:-35,what:'readings of signal strength measured by the phone'}};
 // LV: the live walk. live: the same, but only while it is the one on screen
 D.all={quality:D.walks.flatMap(w=>w.layers.quality),strength:D.walks.flatMap(w=>w.layers.strength)};
-let A=D.all,LV=null,live=null,view='all',L='quality',n=A[L].length/3;
+let A=D.all,LV=null,live=null,view='all',want='strength',L=want,n=A[L].length/3;
+const layer=()=>{L=A[want].length||!A.quality.length?want:'quality'};      // the chosen layer, unless this walk never recorded it
 const list=()=>{const o=[];if(LV)o.push(['live',LV.on?'Live walk':'Walk just finished']);o.push(['all','All walks combined']);for(let i=D.walks.length-1;i>=0;i--){const w=D.walks[i],x=[w.note,w.layers.strength.length?'':'quality only'].filter(Boolean).join(', ');o.push([String(i),w.name+(x?' ('+x+')':'')])}
  const k=o.join('|');if(list.k!==k){list.k=k;$('pick').replaceChildren(...o.map(([v,t])=>new Option(t,v)))}$('pick').value=view};
 const about=()=>{const i=INFO[L];$('sub').textContent=n.toLocaleString()+' '+i.what+(live?(live.test?' in a simulated test walk, not real data.':' in this walk.'):view==='all'?', from '+D.walks.filter(w=>w.layers[L].length).length+' walks around the apartment with a phone.':', from one walk around the apartment.');list();$('seg').hidden=!live&&!A.strength.length;$('lo').textContent=i.lo;$('hi').textContent=i.hi;for(const b of $('seg').children)b.setAttribute('aria-pressed',b.dataset.k===L)};
@@ -70,7 +71,7 @@ function frame(){const w=innerWidth,h=innerHeight;R.setSize(w,h);cam.aspect=w/h;
  const f=Math.max(1,.95/cam.aspect),d=top?18.5*f:19*f;ctl.target.set(0,0,h>w?0:.6);cam.position.copy(top?new THREE.Vector3(0,d,.63):new THREE.Vector3(d*.32,d*.78,d*.56));ctl.update()}
 $('view').onclick=()=>{top=!top;$('view').textContent=top?'3D view':'Top view';frame()};
 const set=v=>{k=v;T.value=v;paint(Math.round(v))},stop=()=>{playing=false;$('play').textContent='Replay walk'};
-$('seg').onclick=e=>{const w=e.target.dataset.k;if(!w||w===L)return;stop();L=w;n=A[L].length/3;T.max=n;about();set(n)};
+$('seg').onclick=e=>{const w=e.target.dataset.k;if(!w||w===L)return;stop();L=want=w;n=A[L].length/3;T.max=n;about();set(n)};
 $('play').onclick=()=>{if(playing)return stop();playing=true;$('play').textContent='Pause';if(k>=n)k=1};
 T.oninput=()=>{stop();set(+T.value)};addEventListener('resize',frame);
 frame();paint(n);const q=new THREE.Vector3();
@@ -83,16 +84,17 @@ const idle='Not live. Updates by itself during a walk.';
 let heard=0;
 const pts=(q,a,b)=>{const o=[];if(Array.isArray(q))for(let i=0;i+2<q.length&&i<9000;i+=3)if(num(q[i],-1,D.size[0]+1)&&num(q[i+1],-1,D.size[1]+1)&&num(q[i+2],a,b))o.push(q[i],q[i+1],q[i+2]);return o};
 function show(){n=A[L].length/3;T.max=n;about();for(const e of['play','time'])$(e).hidden=!!(live&&live.on);}
-function pickView(v){stop();view=v;live=v==='live'?LV:null;A=live?LV.A:v==='all'?D.all:D.walks[+v].layers;if(!live&&!A[L].length)L='quality';show();set(n)}
+function pickView(v){stop();view=v;live=v==='live'?LV:null;A=live?LV.A:v==='all'?D.all:D.walks[+v].layers;layer();show();set(n)}
 $('pick').onchange=e=>pickView(e.target.value);
 function onWalk(m){
  if(!m||m.v!==1||typeof m.walk!=='string'||m.walk.length>40)return;
  heard=Date.now();const on=m.state!=='finished',fresh=!LV||LV.id!==m.walk;
  if(fresh){if(!on)return;LV={id:m.walk,A:{quality:[],strength:[]}}}
  const was=LV.on;LV.on=on;LV.test=m.test===true;
- if(m.pts){LV.A={quality:pts(m.pts.quality,0,100),strength:pts(m.pts.strength,-120,-5)};if(LV.test&&fresh)L='strength'}
+ if(m.pts){LV.A={quality:pts(m.pts.quality,0,100),strength:pts(m.pts.strength,-120,-5)};}
  const p=m.pos;if(Array.isArray(p)&&num(p[0],-2,20)&&num(p[1],-2,20))LV.at=[p[0],p[1]];
- if(fresh)pickView('live');else if(live&&(m.pts||was!==on)){A=LV.A;show();set(n)}else if(was!==on)list();
+ if(!LV.shown&&on&&m.state!=='waiting'){LV.shown=true;pickView('live')}      // jump to a walk once, when the phone starts
+ else if(live&&(m.pts||was!==on)){A=LV.A;layer();show();set(n)}else if(was!==on)list();
  if(live&&on&&LV.at)goal.copy(P(LV.at[0],LV.at[1],1.2));
  const now=[num(m.q,0,100)&&'quality '+m.q+'%',num(m.s,-120,-5)&&m.s+' dBm'].filter(Boolean).join(', ');
  say(!on?'Walk finished':m.state==='walking'?(LV.test?'Live test':'Live now')+(now?': '+now:''):m.state==='lining up'?'Live: finding the hallway, the map fills in shortly':'Live: waiting for the phone to start',on)}
