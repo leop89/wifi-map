@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Apartment WiFi Map",
     "author": "Built with Claude",
-    "version": (1, 3, 0),
+    "version": (1, 4, 0),
     "blender": (5, 0, 0),
     "location": "3D View > Sidebar (N) > WiFi Map",
     "description": "Live Wi-Fi heat map from iPhone position and signal strength",
@@ -11,6 +11,7 @@ bl_info = {
 import base64
 import collections
 import csv
+import ctypes
 import hashlib
 import hmac
 import http.server
@@ -140,6 +141,7 @@ class Live:
         self.last_draw = 0.0
         self.base = 0            # where this walk starts in samples
         self.web = None          # Broadcast while sharing
+        self.web_note = ""       # why nothing is being shared
         self.web_at = self.web_full = 0.0
 
 
@@ -482,6 +484,7 @@ def mqtt_packet(kind, body):
 
 def tls_context():
     ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     try:                         # Windows can lack a root certificate; Blender ships a full set
         import certifi
         ctx.load_verify_locations(certifi.where())
@@ -546,6 +549,7 @@ def derive(key, use):
 
 def seal(key, message):
     """Encrypt, then sign, so nobody without the link can read, change or invent a message."""
+    message += b" " * (-len(message) % 4096)        # round sizes up: they would hint at what is going on
     start = secrets.token_bytes(16)
     body = b"\x02" + start + aes_ctr(derive(key, "encrypt"), start, message)
     return body + hmac.new(derive(key, "sign"), body, hashlib.sha256).digest()
@@ -559,21 +563,55 @@ def key_file():
     return os.path.join(bpy.utils.user_resource("CONFIG", create=True), "apartment_wifi_map.key")
 
 
-def live_key(new=False):
-    """This PC's key. Made on first use; a new one turns off every link given out before."""
-    path = key_file()
-    if not new:
-        try:
-            with open(path, "rb") as f:
-                key = f.read()
-            if len(key) == 32:
-                return key
-        except FileNotFoundError:
-            pass
-    key = secrets.token_bytes(32)
-    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600), "wb") as f:
-        f.write(key)
+class _Blob(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("data", ctypes.c_void_p)]
+
+
+def windows_vault(data, lock):
+    """Windows' own data protection: only this Windows account on this PC can unlock the result."""
+    call = getattr(ctypes.WinDLL("crypt32"), "CryptProtectData" if lock else "CryptUnprotectData")
+    call.argtypes = [ctypes.POINTER(_Blob), ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                     ctypes.c_uint32, ctypes.POINTER(_Blob)]
+    held = ctypes.create_string_buffer(data, len(data))
+    given, got = _Blob(len(data), ctypes.addressof(held)), _Blob()
+    if not call(ctypes.byref(given), None, None, None, None, 1, ctypes.byref(got)):      # 1: never show a window
+        raise OSError("Windows could not unlock the key")
+    result = ctypes.string_at(got.data, got.size)
+    free = ctypes.WinDLL("kernel32").LocalFree
+    free.argtypes = [ctypes.c_void_p]
+    free(got.data)
+    return result
+
+
+def live_key():
+    """This PC's key, or None before the first link. A key that can't be read is an error, never quietly replaced:
+    that would turn off every link already given out."""
+    try:
+        with open(key_file(), "rb") as f:
+            kept = f.read()
+    except FileNotFoundError:
+        return None
+    if len(kept) == 32:              # saved by version 1.3, or not on Windows
+        if os.name == "nt":
+            save_key(kept)
+        return kept
+    key = windows_vault(kept, lock=False) if os.name == "nt" and kept else b""
+    if len(key) != 32:
+        raise OSError("the key file is damaged")
     return key
+
+
+def save_key(key):
+    path = key_file()
+    part = path + ".part"
+    with open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600), "wb") as f:
+        f.write(windows_vault(key, lock=True) if os.name == "nt" else key)
+    os.replace(part, path)
+    return key
+
+
+def new_key():
+    return save_key(secrets.token_bytes(32))
 
 
 def private_link(key):
@@ -1121,8 +1159,14 @@ class WIFIMAP_OT_start(bpy.types.Operator):
             threading.Thread(target=signal_worker, daemon=True, args=(live.run_id, p.port + 1)).start()
         live.web_at = live.web_full = 0.0
         if p.share:
-            live.web = Broadcast(live_key())
-            live.web.start()
+            try:                     # a walk must record even when it can't be shared
+                key = live_key()
+                live.web_note = "" if key else "copy the private link first"
+            except OSError as err:
+                key, live.web_note = None, f"key problem: {err}"
+            if key:
+                live.web = Broadcast(key)
+                live.web.start()
         if not bpy.app.timers.is_registered(tick):
             bpy.app.timers.register(tick)
         return {"FINISHED"}
@@ -1134,8 +1178,13 @@ class WIFIMAP_OT_link(bpy.types.Operator):
     bl_description = "Copy the link for watching walks live. Give it only to people you trust"
 
     def execute(self, context):
-        context.window_manager.clipboard = private_link(live_key())
-        self.report({"INFO"}, "Private link copied. Paste it in a message to yourself")
+        try:
+            key = live_key() or new_key()
+        except OSError as err:
+            self.report({"ERROR"}, f"Key problem: {err}. The button beside this one makes a new link")
+            return {"CANCELLED"}
+        context.window_manager.clipboard = private_link(key)
+        self.report({"INFO"}, "Private link copied. Anyone who gets it can watch, so send it privately")
         return {"FINISHED"}
 
 
@@ -1152,7 +1201,11 @@ class WIFIMAP_OT_new_link(bpy.types.Operator):
         return context.window_manager.invoke_confirm(self, event)
 
     def execute(self, context):
-        context.window_manager.clipboard = private_link(live_key(new=True))
+        try:
+            context.window_manager.clipboard = private_link(new_key())
+        except OSError as err:
+            self.report({"ERROR"}, f"Could not save the new key: {err}. The old link still works")
+            return {"CANCELLED"}
         self.report({"INFO"}, "Old link turned off. New link copied")
         return {"FINISHED"}
 
@@ -1227,7 +1280,7 @@ class WIFIMAP_PT_panel(bpy.types.Panel):
             info.separator()
         info.label(text=f"Position: {live.pos_status or 'off'}")
         info.label(text=f"Strength: {live.sig_status or 'off'}")
-        info.label(text=f"Live link: {live.web.status if live.web else 'off'}")
+        info.label(text=f"Live link: {live.web.status if live.web else live.running and p.share and live.web_note or 'off'}")
         count = len(live.samples) + len(live.current)
         now = []
         if "QUALITY" in live.latest:

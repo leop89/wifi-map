@@ -161,7 +161,16 @@ for n in (0,1,15,16,17,1000,30001):
     k,c,x=os.urandom(32),(b"\xff"*15+b"\xf0" if n==1000 else os.urandom(16)),os.urandom(n); assert m.aes_ctr(k,c,x)==Cipher(algorithms.AES(k),modes.CTR(c)).encryptor().update(x), n
 t0=time.time(); sealed=m.seal(k,b"x"*30000); print("encrypting a full walk takes ms",round((time.time()-t0)*1000,1))
 assert m.seal(k,b"same")!=m.seal(k,b"same") and b"xxxx" not in sealed
-m.key_file=lambda: d+"/k"; a=m.live_key(); assert len(a)==32 and m.live_key()==a and m.live_key(new=True)!=a and m.live_key()!=a
+assert {len(m.seal(k,b"x"*n)) for n in (1,60,4096)}=={4096+49} and len(m.seal(k,b"x"*4097))==8192+49, "sizes are rounded up"
+m.key_file=lambda: d+"/k"; assert m.live_key() is None; a=m.new_key(); assert len(a)==32 and m.live_key()==a and m.new_key()!=a and m.live_key()!=a
+a=m.live_key()
+# a key that can't be read is reported, never replaced, and the walk still records
+p=bpy.context.scene.wifi_map; p.share=True; p.position_source="SIM"; open(d+"/k","wb").write(a[:20])
+bpy.ops.wifimap.start(); assert L.running and L.web is None and "damaged" in L.web_note; m.tick(); bpy.ops.wifimap.stop(); assert open(d+"/k","rb").read()==a[:20]
+try: bpy.ops.wifimap.link(); raise AssertionError("must refuse")
+except RuntimeError: pass
+os.remove(d+"/k"); bpy.ops.wifimap.start(); assert L.web is None and "copy" in L.web_note and not os.path.exists(d+"/k"); bpy.ops.wifimap.stop()
+open(d+"/k","wb").write(a); bpy.ops.wifimap.start(); assert L.web and L.web.key==a; bpy.ops.wifimap.stop(); p.position_source="FREED"
 assert a.hex() not in m.topic_of(a) and len(m.private_link(a).split("#live=")[1])==43
 # only the phone being tracked, and only from inside the home
 L.raw=None; L.phone_ip=""; assert m.from_phone("192.168.1.5") and not m.from_phone("8.8.8.8") and not m.from_phone("x")

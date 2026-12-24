@@ -10,9 +10,10 @@ Drag to rotate, scroll or pinch to zoom, and press **Replay walk** to watch the 
 
 The page shows saved walks to everyone. Live walks are private: they show only to people with the private link.
 
-- **Encrypted end to end.** Blender encrypts each update (AES-256, signed with HMAC-SHA-256) before it leaves the PC. The public relay that passes it on (broker.emqx.io) sees only scrambled data. It can still tell that something is being sent, and from which internet address.
-- **The key is only in the link and on the devices that opened it.** Browsers never send the part after `#` to a server. In Blender, **Copy private link** copies it, and the button beside it makes a new link and turns off the old one. Never put the link in this repository.
-- **Fakes are ignored.** The page drops anything unsigned, changed, repeated or old.
+- **Encrypted end to end.** Blender encrypts each update (AES-256, signed with HMAC-SHA-256) before it leaves the PC. The public relay that passes it on (broker.emqx.io) sees only scrambled data. It can still tell when something is being sent, roughly how much, and from which internet address.
+- **The key is only in the link and on the devices that opened it.** Browsers never send the part after `#` to a server. In Blender, **Copy private link** copies it, and the button beside it makes a new link and turns off the old one. On Windows the key is stored under the account's own data protection. Never put the link in this repository.
+- **Fakes are ignored.** The page drops anything unsigned, changed, repeated or old, and asks before a different link replaces the saved one.
+- **Limits.** Anyone holding the link can watch, could read earlier live data if they had recorded it, and could send fake data. Whoever controls this GitHub account controls the page, so protect it with two-factor sign-in.
 - **No ads, trackers or cookies.** The page may run only its own code and contact only GitHub, plus the relay when live view is on. Browsers refuse everything else.
 - **On the home network,** the add-on accepts readings only from local addresses and, while it is tracking a phone, only from that phone.
 
