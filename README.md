@@ -9,7 +9,7 @@ Drag to rotate, scroll or pinch to zoom, and press **Replay walk** to watch the 
 ## What it measures
 
 - **Connection quality:** how steadily the phone's position updates (30 a second) reach the PC. Long gaps show as red.
-- **Signal strength:** the level the iPhone itself reports, in dBm, sent by an Apple Shortcut. Appears once a walk has recorded it.
+- **Signal strength:** the level the iPhone itself reports, in dBm, sent by an Apple Shortcut.
 
 ## What's here
 
