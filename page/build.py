@@ -30,7 +30,7 @@ def read(path):
     part = coverage([q[:2] for q in quality + strength])
     name = f"{when:%b} {when.day}, {when.hour % 12 or 12}:{when:%M %p}"
     print(f"{name}: {len(quality)} quality, {len(strength)} strength, {part:.0%} of the floor")
-    return dict(name=name, note="partial" if part < .7 else "",
+    return dict(id=path.name, name=name, note="partial" if part < .6 else "",
                 layers=dict(quality=[v for q in quality for v in q], strength=[v for q in strength for v in q]))
 
 

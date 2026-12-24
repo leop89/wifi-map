@@ -137,4 +137,19 @@ after=outside([q[:2] for q in m.placed(p)])
 L.saved=False; m.autosave(); assert outside([(float(r[0]),float(r[1])) for r in list(csv.reader(open(d+"/wifi_walk_crooked.csv")))[1:]])==after
 fix=L.fix; bpy.ops.wifimap.start(); assert L.fix==(0,0,0) and not L.current; bpy.ops.wifimap.stop()
 assert m.fit_walls([(1,1)]*50)==(0,0,0)
+# 5. nothing may lose a walk
+def record(n=3): L.samples+=[(1,1,50,"QUALITY")]*n; L.saved=False
+def saved(tag): return len(glob.glob(f"{d}/wifi_walk_{tag}.csv")) and len(open(f"{d}/wifi_walk_{tag}.csv").readlines())-1
+bpy.ops.wifimap.start(); L.started="err"; record(); paint=m.repaint
+def boom(): raise RuntimeError("test")
+m.repaint=boom; L.last_draw=0; wait=m.tick(); m.repaint=paint; print("error in a tick: next try in",wait); assert wait and "still recording" in L.sig_status and L.running
+swap=m.os.replace; tries=[]
+def locked(*a): tries.append(1); raise PermissionError("locked")
+m.os.replace=locked; m.autosave(final=False); m.os.replace=swap; assert not saved("err") and not L.saved and not glob.glob(d+"/*.part")
+m.autosave(final=False); assert saved("err")==3; record(); m.autosave(final=False); assert saved("err")==6 and not L.saved
+try: bpy.ops.wifimap.clear(); raise AssertionError("clear must be off during a walk")
+except RuntimeError: pass
+bpy.ops.wifimap.stop(); assert L.saved
+bpy.ops.wifimap.start(); L.started="open"; record(4); bpy.ops.wm.open_mainfile(filepath=d+"/a.blend"); print("opening a file mid-walk: running",L.running,"rows kept",saved("open")); assert not L.running and saved("open")==4
+assert len(m.ROOM_NAMES)==len(m.ROOMS)
 m.unregister(); print("ALL OK")

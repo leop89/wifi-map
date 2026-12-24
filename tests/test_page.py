@@ -3,7 +3,7 @@
 Run with:  cd tests && npm install && pip install playwright && playwright install chromium && python test_page.py
 Set CHROME to use an installed browser instead.
 """
-import json, os, pathlib, re, subprocess, tempfile
+import json, os, pathlib, re, subprocess
 from playwright.sync_api import sync_playwright
 
 here = pathlib.Path(__file__).resolve().parent
@@ -11,8 +11,23 @@ relay = subprocess.Popen(["node", "relay.js"], cwd=here, stdin=subprocess.PIPE, 
 port = relay.stdout.readline().strip()
 html, swapped = re.subn(r"wss://broker\.emqx\.io:8084", f"ws://127.0.0.1:{port}", (here.parent / "index.html").read_text(encoding="utf-8"))
 assert swapped == 1
-page_file = pathlib.Path(tempfile.mkdtemp()) / "index.html"
-page_file.write_text(html, encoding="utf-8")
+SITE = "http://127.0.0.1/wifi-map/"
+extra = "wifi_walk_2026-12-31_181500.csv"        # a walk uploaded after the page was built
+
+
+def site(route):
+    name = route.request.url.removeprefix(SITE)
+    if not name:
+        route.fulfill(body=html, content_type="text/html")
+    else:
+        assert name == "data/" + extra, name
+        rows = [f"{1 + i % 5 * .1:.2f},{6 + i * .1:.2f},{-40 - i},signal_dbm" for i in range(20)] + ["2,8,97,quality_percent"]
+        route.fulfill(body="x_m,y_m,value,kind\r\n" + "\r\n".join(rows) + "\r\n", content_type="text/csv")
+
+
+def listing(route):
+    names = [f.name for f in (here.parent / "data").iterdir()] + [extra, "notes.txt"]
+    route.fulfill(json=[{"name": n} for n in names], headers={"Access-Control-Allow-Origin": "*"})
 
 
 def local(route):       # the pinned libraries come from node_modules, so the test needs no internet
@@ -26,12 +41,15 @@ def send(state, quality=(), strength=(), **more):
 
 
 with sync_playwright() as p:
-    browser = p.chromium.launch(executable_path=os.environ.get("CHROME"), args=["--use-gl=swiftshader", "--enable-unsafe-swiftshader", "--no-sandbox"])
+    browser = p.chromium.launch(executable_path=os.environ.get("CHROME"), args=["--use-gl=swiftshader", "--enable-unsafe-swiftshader", "--no-sandbox",
+        "--disable-features=LocalNetworkAccessChecks,LocalNetworkAccessChecksWebSockets"])
     g = browser.new_page(viewport=dict(width=390, height=800))
     errors = []
     g.on("pageerror", lambda e: errors.append(str(e)))
     g.route("**/cdn.jsdelivr.net/**", local)
-    g.goto(page_file.as_uri())
+    g.route(SITE + "**", site)
+    g.route("https://api.github.com/**", listing)
+    g.goto(SITE)
     g.wait_for_function("window.ready", timeout=60000)
 
     def see(what, live, results, layer):
@@ -45,6 +63,30 @@ with sync_playwright() as p:
 
     S, Q = "Signal strength", "Connection quality"
     see("opens on combined strength", "Not live", "All walks", S)
+    g.wait_for_function("[...document.querySelectorAll('#pick option')].some(o => o.text.startsWith('Dec 31, 6:15 PM (partial'))")
+    assert "Dec 31" in g.inner_text("#pick option:nth-child(2)"), "newest walk comes first"
+    print("ok: a walk uploaded to GitHub appears by itself")
+    g.click("#rooms summary")
+    table = g.inner_text("#roomrows")
+    assert all(r in table for r in ("Kitchen", "Hall", "Living room", "Bathroom", "Bedroom")) and "dBm" in table and "Closet" not in table, table
+    g.screenshot(path=os.environ.get("SHOT", os.devnull) + ".png") if os.environ.get("SHOT") else None
+    g.click("#rooms summary")
+    print("ok: summary by room")
+    g.wait_for_timeout(1500)
+    before = g.evaluate("window.drawn")
+    g.wait_for_timeout(1000)
+    assert g.evaluate("window.drawn") - before <= 1, "nothing moves, so nothing should be drawn"
+    print("ok: rests when nothing moves")
+    spot = lambda: [float(v) for v in re.findall(r"-?[\d.]+(?=px)", g.evaluate("document.querySelector('.tag').style.transform"))]
+    start = spot()
+    g.mouse.move(200, 400); g.mouse.down(); g.mouse.move(280, 420, steps=5); g.mouse.up()
+    g.wait_for_function("(() => { const d = window.drawn, w = window.was; window.was = d; return d === w })()", polling=700)   # settled
+    turned = spot()
+    g.set_viewport_size(dict(width=390, height=740)); g.wait_for_timeout(700)
+    g.set_viewport_size(dict(width=390, height=800)); g.wait_for_timeout(700)
+    print("label at", start, turned, spot())
+    assert max(abs(a - b) for a, b in zip(start, turned)) > 20 and max(abs(a - b) for a, b in zip(spot(), turned)) < 2, "resizing must keep the viewer's angle"
+    print("ok: resizing keeps the viewer's angle")
     walks = g.eval_on_selector_all("#pick option", "o => o.map(x => x.value)")
     for v in walks:
         g.select_option("#pick", v)

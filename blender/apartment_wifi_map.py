@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Apartment WiFi Map",
     "author": "Built with Claude",
-    "version": (1, 1, 0),
+    "version": (1, 2, 0),
     "blender": (5, 0, 0),
     "location": "3D View > Sidebar (N) > WiFi Map",
     "description": "Live Wi-Fi heat map from iPhone position and signal strength",
@@ -20,6 +20,7 @@ import socket
 import ssl
 import threading
 import time
+import traceback
 import urllib.parse
 
 import bpy
@@ -63,6 +64,7 @@ _ROOMS = [  # floor areas: x1, y1, x2, y2
     (-3.7, -5.06, -2.15, -.5), (-3.1, -.5, -1.13, .57), (-3.1, .57, -2.0, 4.72), (-2.1, 2.3, -1.7, 3.58),
     (-1.8, 1.26, 3.67, 4.84), (-1.95, .69, -1.19, 1.19), (-1.13, -.21, 1.06, 1.14), (-2.0, -5.06, 1.03, -.35)]
 ROOMS = [(a + OX, b + OY, c + OX, d + OY) for a, b, c, d in _ROOMS]
+ROOM_NAMES = ["Kitchen", "Hall", "Hall", "Hall", "Living room", "Closet", "Bathroom", "Bedroom"]    # same order
 _WINDOWS = [(1.03, -2.2, 1.03, -1.0), (1.03, -4.5, 1.03, -3.4), (-1.1, -5.06, .1, -5.06), (1.6, 1.27, 3.1, 1.27)]
 _FURNITURE = [  # name, x, y, width, depth, height, height off floor (x, y = centre)
     ("Bed (queen)", .2, -1.48, 1.52, 2.03, .6, 0), ("Nightstand", -.87, -.62, .45, .4, .55, 0),
@@ -127,7 +129,8 @@ class Live:
         self.arrivals = collections.deque(maxlen=400)   # when each position packet came in
         self.source = ""         # real or simulated readings
         self.latest = {}         # last value of each kind
-        self.saved = True
+        self.saved = True        # nothing new since the final save
+        self.save_at, self.save_count = 0.0, 0
         self.started = ""
         self.last_draw = 0.0
         self.base = 0            # where this walk starts in samples
@@ -695,7 +698,7 @@ def refit(p, wait=False):
 
 
 _R, _W = np.array(ROOMS), np.array(WALLS)
-BEDROOM = 7                    # its place in ROOMS
+BEDROOM = ROOM_NAMES.index("Bedroom")
 
 
 def placed(p):
@@ -748,6 +751,16 @@ def follow(p, raw, now):
 
 # ---------------------------------------------------------------- main loop
 def tick():
+    """Blender drops a timer that raises, which would end a walk without a word. So report it and carry on."""
+    try:
+        return walk_step()
+    except Exception as err:
+        traceback.print_exc()
+        live.sig_status = f"Problem, still recording: {type(err).__name__}"
+        return 0.5
+
+
+def walk_step():
     if not live.running:
         return None
     p = bpy.context.scene.wifi_map
@@ -790,8 +803,8 @@ def tick():
                 if value is not None:   # kept from the very start, placed once lined up
                     live.latest[kind] = value
                     live.current.append((*raw[:3], value, kind))
-        elif now - raw[3] > 10:
-            autosave()
+        if now - live.save_at > 10:
+            autosave(final=now - raw[3] > 10)
         refit(p)
     moving = p.position_source == "SIM" or (raw and now - raw[3] < STALE)
     share(p, "walking" if pos else "lining up" if moving else "waiting", pos)
@@ -811,25 +824,39 @@ def tick():
 
 
 def write_csv(path, readings):
-    with open(path, "w", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["x_m", "y_m", "value", "kind"])
-        w.writerows((round(x, 3), round(y, 3), round(v, 1), "quality_percent" if k == "QUALITY" else "signal_dbm")
-                    for x, y, v, k in readings)
+    """Write beside the target and swap it in, so a crash can't leave half a file."""
+    part = path + ".part"
+    try:
+        with open(part, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["x_m", "y_m", "value", "kind"])
+            w.writerows((round(x, 3), round(y, 3), round(v, 1), "quality_percent" if k == "QUALITY" else "signal_dbm")
+                        for x, y, v, k in readings)
+        os.replace(part, path)
+    except OSError:
+        if os.path.exists(part):
+            os.remove(part)
+        raise
 
 
-def autosave():
-    """Real walks are written next to the .blend file, so closing Blender can't lose them."""
+def autosave(final=True):
+    """Real walks go next to the .blend file: every 10 seconds, and lined up one last time at the end."""
     if live.saved or not bpy.data.filepath:
         return
-    live.saved = True
-    try:
-        p = bpy.context.scene.wifi_map
+    p = bpy.context.scene.wifi_map
+    live.save_at = time.time()
+    if final:
         refit(p, wait=True)
-        write_csv(os.path.join(os.path.dirname(bpy.data.filepath), f"wifi_walk_{live.started}.csv"),
-                  live.samples[live.base:] + placed(p))      # this walk only
-    except OSError as err:
+    readings = live.samples[live.base:] + placed(p)      # this walk only
+    if not readings or not final and len(readings) == live.save_count:
+        return
+    try:
+        write_csv(os.path.join(os.path.dirname(bpy.data.filepath), f"wifi_walk_{live.started}.csv"), readings)
+    except OSError as err:                               # tried again in 10 seconds
         live.sig_status = f"Could not save walk: {err}"
+        return
+    live.save_count = len(readings)
+    live.saved = final
 
 
 def end_share(p):
@@ -840,9 +867,19 @@ def end_share(p):
         live.web = None
 
 
+@bpy.app.handlers.persistent
+def before_opening(*_):
+    """Opening another file ends Blender's timers, so finish the walk properly first."""
+    if live.running:
+        stop()
+
+
 def stop():
     end_share(getattr(bpy.context.scene, "wifi_map", None))
     autosave()
+    if not live.saved and live.running and bpy.data.filepath:       # one more try, if something held the file
+        time.sleep(0.5)
+        autosave()
     live.running = False
     live.run_id += 1
     live.samples += placed(bpy.context.scene.wifi_map)
@@ -951,6 +988,7 @@ class WIFIMAP_OT_start(bpy.types.Operator):
         if p.position_source == "SIM":
             p.show = "STRENGTH"
         live.arrivals.clear()
+        live.saved, live.save_at, live.save_count = True, time.time(), 0
         live.running = True
         live.sim_start = time.time()
         live.last_seen = 0.0
@@ -989,6 +1027,10 @@ class WIFIMAP_OT_stop(bpy.types.Operator):
 class WIFIMAP_OT_clear(bpy.types.Operator):
     bl_idname = "wifimap.clear"
     bl_label = "Clear readings"
+
+    @classmethod
+    def poll(cls, context):
+        return not live.running
 
     def invoke(self, context, event):
         return context.window_manager.invoke_confirm(self, event)
@@ -1060,7 +1102,9 @@ class WIFIMAP_PT_panel(bpy.types.Panel):
         row = lay.row(align=True)
         row.enabled = bool(count)
         row.operator("wifimap.save")
-        row.operator("wifimap.clear")
+        clear = row.row(align=True)
+        clear.enabled = not live.running         # the line-up needs the whole walk
+        clear.operator("wifimap.clear")
         lay.operator("wifimap.scan", icon="VIEW3D")
         lay.prop(p, "show_settings", icon="TRIA_DOWN" if p.show_settings else "TRIA_RIGHT", emboss=False)
         if not p.show_settings:
@@ -1099,10 +1143,12 @@ def register():
     for c in CLASSES:
         bpy.utils.register_class(c)
     bpy.types.Scene.wifi_map = PointerProperty(type=WifiMapSettings)
+    bpy.app.handlers.load_pre.append(before_opening)
 
 
 def unregister():
     stop()
+    bpy.app.handlers.load_pre.remove(before_opening)
     if bpy.app.timers.is_registered(tick):
         bpy.app.timers.unregister(tick)
     del bpy.types.Scene.wifi_map

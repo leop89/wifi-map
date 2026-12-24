@@ -16,23 +16,33 @@ input{flex:1;min-width:60px;accent-color:var(--accent)}
 #err{position:fixed;inset:0;display:none;place-items:center;padding:30px;text-align:center}
 .seg{display:flex;gap:6px;margin-top:12px;pointer-events:auto}.seg button{min-height:36px;font-size:13px;padding:0 11px}.seg button[aria-pressed=true]{background:var(--ink);border-color:var(--ink);color:#fff}[hidden]{display:none!important}
 .pick{display:flex;align-items:center;gap:8px;margin-top:12px;font-size:13px;font-weight:600;pointer-events:auto}select{font:inherit;font-size:14px;font-weight:600;flex:1;min-width:0;min-height:38px;padding:0 8px;border-radius:9px;border:1px solid var(--line);background:#fff;color:var(--ink)}select:focus-visible{outline:3px solid #8fb4ff;outline-offset:2px}
+#rooms{position:fixed;right:20px;top:16px;background:var(--card);border:1px solid var(--line);border-radius:12px;font-size:14px}#rooms summary{cursor:pointer;font-weight:600;padding:9px 14px;min-height:40px}#rooms summary:focus-visible{outline:3px solid #8fb4ff;outline-offset:2px;border-radius:12px}
+#rooms table{border-collapse:collapse;margin:0 14px 10px}#rooms th{font-weight:600;text-align:left}#rooms thead th{color:var(--soft);font-size:12px}#rooms td{text-align:right;font-variant-numeric:tabular-nums}#rooms th,#rooms td{padding:3px 0 3px 14px;white-space:nowrap}#rooms th:first-child{padding-left:0}#rooms td:last-child{text-align:left}
+@media(max-width:760px){#rooms{right:auto;left:12px;top:auto;bottom:88px}}
 #live{display:flex;align-items:center;gap:8px;margin-top:12px;font-size:14px;color:var(--soft)}#live i{flex:none;width:9px;height:9px;border-radius:50%;background:#9aa8a8}#live.on{color:var(--ink);font-weight:600}#live.on i{background:#d3222a}
 @media(prefers-reduced-motion:no-preference){#live.on i{animation:beat 1.4s infinite}}@keyframes beat{50%{opacity:.25}}
 </style>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.188.0/examples/jsm/"}}</script></head>
 <body><header><h1>Apartment Wi-Fi map</h1><p id="sub"></p><div class="key"><span id="lo"></span><span class="bar"></span><span id="hi"></span></div><label class="pick">Results <select id="pick"></select></label><div class="seg" id="seg" role="group" aria-label="What to show"><button data-k="strength">Signal strength</button><button data-k="quality">Connection quality</button></div><div id="live" role="status"><i></i><span id="livetext">Connecting for live updates…</span></div></header>
+<details id="rooms"><summary>By room</summary><table><thead><tr><th>Room</th><th>Average</th><th>Lowest</th><th></th></tr></thead><tbody id="roomrows"></tbody></table></details>
 <footer><button class="main" id="play">Replay walk</button><input id="time" type="range" min="0" step="1" aria-label="Position in the walk"><button id="view">Top view</button></footer>
 <div id="err">The 3D view couldn't load. Try another browser, or check that this one allows WebGL.</div>
 <script type="module">
 const D=/*DATA*/null,$=i=>document.getElementById(i);
 const INFO={quality:{lo:'Dropping out',hi:'Smooth',a:0,b:100,what:'readings of how smoothly data arrived'},strength:{lo:'Weak, -80 dBm',hi:'Strong, -35 dBm',a:-80,b:-35,what:'readings of signal strength measured by the phone'}};
 // LV: the live walk. live: the same, but only while it is the one on screen
-D.all={quality:D.walks.flatMap(w=>w.layers.quality),strength:D.walks.flatMap(w=>w.layers.strength)};
+const combine=()=>{D.all={quality:D.walks.flatMap(w=>w.layers.quality),strength:D.walks.flatMap(w=>w.layers.strength)}};combine();
 let A=D.all,LV=null,live=null,view='all',want='strength',L=want,n=A[L].length/3;
 const layer=()=>{L=A[want].length||!A.quality.length?want:'quality'};      // the chosen layer, unless this walk never recorded it
-const list=()=>{const o=[];if(LV)o.push(['live',LV.on?'Live walk':'Walk just finished']);o.push(['all','All walks combined']);for(let i=D.walks.length-1;i>=0;i--){const w=D.walks[i],x=[w.note,w.layers.strength.length?'':'quality only'].filter(Boolean).join(', ');o.push([String(i),w.name+(x?' ('+x+')':'')])}
+const list=()=>{const o=[];if(LV)o.push(['live',LV.on?'Live walk':'Walk just finished']);o.push(['all','All walks combined']);for(const i of D.walks.map((w,i)=>i).sort((a,b)=>D.walks[a].id<D.walks[b].id?1:-1)){const w=D.walks[i],x=[w.note,w.layers.strength.length?'':'quality only'].filter(Boolean).join(', ');o.push([String(i),w.name+(x?' ('+x+')':'')])}
  const k=o.join('|');if(list.k!==k){list.k=k;$('pick').replaceChildren(...o.map(([v,t])=>new Option(t,v)))}$('pick').value=view};
-const about=()=>{const i=INFO[L];$('sub').textContent=n.toLocaleString()+' '+i.what+(live?(live.test?' in a simulated test walk, not real data.':' in this walk.'):view==='all'?', from '+D.walks.filter(w=>w.layers[L].length).length+' walks around the apartment with a phone.':', from one walk around the apartment.');list();$('seg').hidden=!live&&!A.strength.length;$('lo').textContent=i.lo;$('hi').textContent=i.hi;for(const b of $('seg').children)b.setAttribute('aria-pressed',b.dataset.k===L)};
+const GRADE={strength:v=>v>=-55?'Strong':v>=-67?'Good':v>=-72?'Fair':'Weak',quality:v=>v>=90?'Smooth':v>=75?'Good':v>=50?'Fair':'Poor'};
+function byRoom(){const m=new Map(D.names.filter(r=>r!=='Closet').map(r=>[r,[]]));
+ for(let i=0;i<A[L].length;i+=3){const x=A[L][i],y=A[L][i+1],r=D.rooms.findIndex(r=>x>=r[0]&&x<=r[2]&&y>=r[1]&&y<=r[3]);if(r>=0)m.get(D.names[r])?.push(A[L][i+2])}
+ const u=L==='quality'?'%':' dBm';
+ $('roomrows').replaceChildren(...[...m].map(([r,v])=>{const a=v.reduce((p,c)=>p+c,0)/v.length,tr=document.createElement('tr'),few=v.length<3;
+  [r,few?'–':Math.round(a)+u,few?'–':v.reduce((p,c)=>Math.min(p,c))+u,few?'Not enough data':GRADE[L](Math.round(a))].forEach((t,i)=>{const c=document.createElement(i?'td':'th');c.textContent=t;tr.append(c)});return tr}))}
+const about=()=>{byRoom();const i=INFO[L];$('sub').textContent=n.toLocaleString()+' '+i.what+(live?(live.test?' in a simulated test walk, not real data.':' in this walk.'):view==='all'?', from '+D.walks.filter(w=>w.layers[L].length).length+' walks around the apartment with a phone.':', from one walk around the apartment.');list();$('seg').hidden=!live&&!A.strength.length;$('lo').textContent=i.lo;$('hi').textContent=i.hi;for(const b of $('seg').children)b.setAttribute('aria-pressed',b.dataset.k===L)};
 about();
 let THREE,OrbitControls;
 try{THREE=await import('three');({OrbitControls}=await import('three/addons/controls/OrbitControls.js'))}catch(e){$('err').style.display='grid';throw e}
@@ -63,26 +73,29 @@ const stops=['#b32323','#e07b1a','#e6cc33','#2e9e50'].map(c=>new THREE.Color(c))
 const goal=you.position.clone();
 function paint(k){const B=new Map();for(let i=0;i<k;i++){const x=Math.round(A[L][i*3]/C),y=Math.round(A[L][i*3+1]/C),key=x*1000+y,b=B.get(key)||B.set(key,[x,y,0,0]).get(key);b[2]+=A[L][i*3+2];b[3]++}
  const T=new Float32Array(N),W=new Float32Array(N);for(const[x,y,s,c]of B.values()){const w=reach(x,y);for(let i=0;i<w.length;i+=2){T[w[i]]+=w[i+1];W[w[i]]+=w[i+1]*s/c}}
- for(let i=0;i<N;i++){if(!T[i])tmp.copy(none);else{const t=Math.min(.9999,Math.max(0,(W[i]/T[i]-INFO[L].a)/(INFO[L].b-INFO[L].a)))*3,j=Math.floor(t);tmp.copy(stops[j]).lerp(stops[j+1],t-j)}tmp.toArray(col,i*3)}g.attributes.color.needsUpdate=true;
+ for(let i=0;i<N;i++){if(!T[i])tmp.copy(none);else{const t=Math.min(.9999,Math.max(0,(W[i]/T[i]-INFO[L].a)/(INFO[L].b-INFO[L].a)))*3,j=Math.floor(t);tmp.copy(stops[j]).lerp(stops[j+1],t-j)}tmp.toArray(col,i*3)}g.attributes.color.needsUpdate=true;dirty=true;
  const l=Math.max(0,Math.min(n,k)-1)*3;if(n&&!(live&&live.on))goal.copy(you.position.copy(P(A[L][l],A[L][l+1],1.2)))}
 const tags=[['Living room',4.7,7.1],['Bedroom',3.2,2.3],['Kitchen',1.2,1.5],['Bathroom',3.5,5.5],['Hall',1.2,6.6],['Gateway',...D.gateway,1.15]].map(([t,x,y,h=.05])=>{const e=document.createElement('div');e.className='tag';e.textContent=t;document.body.append(e);return[e,P(x,y,h)]});
 let top=false,playing=false,k=n,last=0;const T=$('time');T.max=n;T.value=n;
-function frame(){const w=innerWidth,h=innerHeight;R.setSize(w,h);cam.aspect=w/h;cam.updateProjectionMatrix();
- const f=Math.max(1,.95/cam.aspect),d=top?18.5*f:19*f;ctl.target.set(0,0,h>w?0:.6);cam.position.copy(top?new THREE.Vector3(0,d,.63):new THREE.Vector3(d*.32,d*.78,d*.56));ctl.update()}
+let dirty=true,moved=false;ctl.addEventListener('start',()=>{moved=true});
+function size(){R.setSize(innerWidth,innerHeight);cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();dirty=true}
+function frame(){size();moved=false;const f=Math.max(1,.95/cam.aspect),d=top?18.5*f:19*f;ctl.target.set(0,0,cam.aspect<1?0:.6);cam.position.copy(top?new THREE.Vector3(0,d,.63):new THREE.Vector3(d*.32,d*.78,d*.56));ctl.update()}
 $('view').onclick=()=>{top=!top;$('view').textContent=top?'3D view':'Top view';frame()};
 const set=v=>{k=v;T.value=v;paint(Math.round(v))},stop=()=>{playing=false;$('play').textContent='Replay walk'};
 $('seg').onclick=e=>{const w=e.target.dataset.k;if(!w||w===L)return;stop();L=want=w;n=A[L].length/3;T.max=n;about();set(n)};
 $('play').onclick=()=>{if(playing)return stop();playing=true;$('play').textContent='Pause';if(k>=n)k=1};
-T.oninput=()=>{stop();set(+T.value)};addEventListener('resize',frame);
+T.oninput=()=>{stop();set(+T.value)};addEventListener('resize',()=>moved?size():frame());      // a phone's address bar sliding away must not undo the viewer's angle
+if(innerWidth>1350)$('rooms').open=true;
 frame();paint(n);const q=new THREE.Vector3();
 R.setAnimationLoop(t=>{const dt=Math.min(.1,(t-last)/1000);last=t;you.position.lerp(goal,1-Math.exp(-dt*6));if(playing){k+=dt*n/20;if(k>=n){set(n);stop()}else set(k)}
- ctl.update();R.render(S,cam);for(const[e,p]of tags){q.copy(p).project(cam);e.style.transform=`translate(${(q.x+1)/2*innerWidth}px,${(1-q.y)/2*innerHeight}px) translate(-50%,-50%)`}});
+ const still=you.position.distanceToSquared(goal)<1e-6;if(!ctl.update()&&still&&!dirty)return;dirty=false;R.render(S,cam);window.drawn=(window.drawn||0)+1;      // nothing moved: save the battery
+ for(const[e,p]of tags){q.copy(p).project(cam);e.style.transform=`translate(${(q.x+1)/2*innerWidth}px,${(1-q.y)/2*innerHeight}px) translate(-50%,-50%)`}});
 // live walks: Blender sends the walk so far about once a second through a public relay
 const RELAY='wss://broker.emqx.io:8084/mqtt',TOPIC='leop89-wifi-map/7c1e94d2ab60/walk';
 const num=(v,a,b)=>typeof v==='number'&&v>=a&&v<=b,say=(t,on)=>{$('livetext').textContent=t;$('live').classList.toggle('on',!!on)};
 const idle='Not live. Updates by itself during a walk.';
 let heard=0;
-const pts=(q,a,b)=>{const o=[];if(Array.isArray(q))for(let i=0;i+2<q.length&&i<9000;i+=3)if(num(q[i],-1,D.size[0]+1)&&num(q[i+1],-1,D.size[1]+1)&&num(q[i+2],a,b))o.push(q[i],q[i+1],q[i+2]);return o};
+const pts=(q,a,b)=>{const o=[];if(Array.isArray(q))for(let i=0;i+2<q.length&&i<30000;i+=3)if(num(q[i],-1,D.size[0]+1)&&num(q[i+1],-1,D.size[1]+1)&&num(q[i+2],a,b))o.push(q[i],q[i+1],q[i+2]);return o};
 function show(){n=A[L].length/3;T.max=n;about();for(const e of['play','time'])$(e).hidden=!!(live&&live.on);}
 function pickView(v){stop();view=v;live=v==='live'?LV:null;A=live?LV.A:v==='all'?D.all:D.walks[+v].layers;layer();show();set(n)}
 $('pick').onchange=e=>pickView(e.target.value);
@@ -110,5 +123,17 @@ sc.onload=()=>{
   k.on('message',(t,b)=>{if(k!==c)return;seen=Date.now();if(t===ECHO||b.length>300000)return;let m;try{m=JSON.parse(b.toString())}catch{return}onWalk(m)})};
  const check=()=>{if(Date.now()-seen>25000)open();else if(c.connected)c.publish(ECHO,'1')};
  open();setInterval(check,8000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)check()});addEventListener('online',open)};document.head.append(sc);
+// Walks added to data/ on GitHub since this page was built. Uploading the file there is enough to see it here.
+const REPO='leop89/wifi-map';
+function readWalk(name,text){const m=/^wifi_walk_(\d{4})-(\d\d)-(\d\d)_(\d\d)(\d\d)(\d\d)?\.csv$/.exec(name);if(!m)return;
+ const q=[],s=[];for(const l of text.trim().split(/\r?\n/).slice(1)){const[x,y,v,k]=l.split(',');(k==='signal_dbm'?s:q).push(+(+x).toFixed(2),+(+y).toFixed(2),Math.round(+v))}
+ const w={id:name,note:'',layers:{quality:pts(q,0,100),strength:pts(s,-120,-5)}};if(new Set(w.layers.strength.filter((v,i)=>i%3===2)).size<=5)w.layers.strength=[];
+ const spots=new Map();for(const l of Object.values(w.layers))for(let i=0;i<l.length;i+=3)spots.set(Math.round(l[i]*5)+','+Math.round(l[i+1]*5),[l[i],l[i+1]]);if(!spots.size)return;
+ let seen=0;for(let i=0;i<N;i++)for(const[x,y]of spots.values())if(Math.hypot(vx[i]-x,vy[i]-y)<RE){seen++;break}
+ if(seen/N<.6)w.note='partial';w.name=new Date(+m[1],m[2]-1,+m[3]).toLocaleDateString('en-US',{month:'short',day:'numeric'})+', '+(m[4]%12||12)+':'+m[5]+(m[4]<12?' AM':' PM');return w}
+(async()=>{try{const r=await fetch('https://api.github.com/repos/'+REPO+'/contents/data');if(!r.ok)return;
+ const have=new Set(D.walks.map(w=>w.id)),more=(await r.json()).map(f=>f.name).filter(n=>!have.has(n)&&/^wifi_walk_[\d_-]+\.csv$/.test(n)).slice(-30);
+ for(const n of more){const t=await fetch('data/'+n);const w=t.ok&&readWalk(n,await t.text());if(w)D.walks.push(w)}
+ if(!more.length)return;combine();if(view==='all'&&!playing){A=D.all;layer();show();set(n)}else list()}catch{}})();      // offline or busy: the built-in walks still show
 window.ready=true;
 </script></body></html>

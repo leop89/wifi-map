@@ -31,11 +31,9 @@ Phone tracking drifts, so the add-on turns and shifts each path slightly until i
 
 ## Add a walk
 
-1. Copy the `wifi_walk_*.csv` that Blender saved into `data/`.
-2. Run `python page/build.py`.
-3. Commit and push. The page updates about a minute later.
+Upload the `wifi_walk_*.csv` that Blender saved to the `data` folder ([upload page](https://github.com/leop89/wifi-map/upload/main/data)) and press **Commit changes**. The page finds it by itself after a minute or two.
 
-If the floor plan in the add-on changes, run `python page/layout.py` first.
+To build it into the page as well, run `python page/build.py`, then commit and push. If the floor plan in the add-on changes, run `python page/layout.py` first.
 
 ## Tests
 
