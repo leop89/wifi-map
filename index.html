@@ -93,8 +93,14 @@ function onWalk(m){
 setInterval(()=>{if(live&&live.on&&Date.now()-heard>12000){live.on=false;show();say('The live walk went quiet')}},2000);
 const sc=document.createElement('script');sc.src='https://cdn.jsdelivr.net/npm/mqtt@5.18.1/dist/mqtt.min.js';sc.crossOrigin='anonymous';sc.integrity='sha384-gf4djWDygxMaQPbjYqXMQ5debULwSwvKASjpxbwePfeJXOWp/h4naSWT4LEX5FwM';
 sc.onerror=()=>say('Live updates are unavailable. Showing the saved map.');
-sc.onload=()=>{const c=mqtt.connect(RELAY,{clientId:'aptview'+Math.random().toString(16).slice(2),reconnectPeriod:4000,keepalive:30});
- c.on('connect',()=>{c.subscribe(TOPIC);if(!live)say(idle)});c.on('close',()=>{if(!live)say('Live updates disconnected, retrying…')});c.on('error',()=>{});
- c.on('message',(t,b)=>{if(b.length>300000)return;let m;try{m=JSON.parse(b.toString())}catch{return}onWalk(m)})};document.head.append(sc);
+sc.onload=()=>{
+ // A connection can die without the browser noticing, so the page sends itself a tiny echo through the relay
+ // and starts a new connection when neither the echo nor a walk has arrived for a while.
+ const me=Math.random().toString(16).slice(2),ECHO=TOPIC+'/echo/'+me;let c,seen=0;
+ const open=()=>{if(c)c.end(true);seen=Date.now();const k=c=mqtt.connect(RELAY,{clientId:'aptview'+Math.random().toString(16).slice(2),reconnectPeriod:4000,keepalive:20,queueQoSZero:false});
+  k.on('connect',()=>{k.subscribe([TOPIC,ECHO]);if(!live)say(idle)});k.on('close',()=>{if(k===c&&!live)say('Live updates disconnected, retrying…')});k.on('error',()=>{});
+  k.on('message',(t,b)=>{if(k!==c)return;seen=Date.now();if(t===ECHO||b.length>300000)return;let m;try{m=JSON.parse(b.toString())}catch{return}onWalk(m)})};
+ const check=()=>{if(Date.now()-seen>25000)open();else if(c.connected)c.publish(ECHO,'1')};
+ open();setInterval(check,8000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)check()});addEventListener('online',open)};document.head.append(sc);
 window.ready=true;
 </script></body></html>
