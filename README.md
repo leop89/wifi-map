@@ -4,7 +4,7 @@ An interactive 3D map of Wi-Fi around an apartment, measured by walking through 
 
 **Open it:** https://leop89.github.io/wifi-map/
 
-Drag to rotate, scroll or pinch to zoom, and press **Replay walk** to watch the map fill in.
+Drag to rotate, scroll or pinch to zoom, and press **Replay walk** to watch the map fill in. Use **Results** to switch between earlier walks, or see them all combined.
 
 ## Live walks
 
