@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Apartment WiFi Map",
     "author": "Built with Claude",
-    "version": (0, 9, 0),
+    "version": (1, 0, 0),
     "blender": (5, 0, 0),
     "location": "3D View > Sidebar (N) > WiFi Map",
     "description": "Live Wi-Fi heat map from iPhone position and signal strength",
@@ -11,11 +11,13 @@ bl_info = {
 import collections
 import csv
 import http.server
+import json
 import math
 import os
 import random
 import re
 import socket
+import ssl
 import threading
 import time
 import urllib.parse
@@ -35,6 +37,8 @@ COLL = "Apartment"
 STRONG, WEAK = -35.0, -80.0      # dBm at the green and red ends of the scale
 CELL = 0.15                      # heat map cell size, metres
 REACH = 0.7                      # how far one reading spreads, metres
+RELAY = ("broker.emqx.io", 8883)  # free public relay the web page listens to, over TLS
+TOPIC = "leop89-wifi-map/7c1e94d2ab60/walk"      # must match the web page
 STALE = 3.0                      # ignore position/signal older than this, seconds
 
 # ---------------------------------------------------------------- layout
@@ -122,6 +126,9 @@ class Live:
         self.saved = True
         self.started = ""
         self.last_draw = 0.0
+        self.base = 0            # where this walk starts in samples
+        self.web = None          # Broadcast while sharing
+        self.web_at = self.web_full = 0.0
 
 
 live = Live()
@@ -430,6 +437,124 @@ def repaint():
     me.update()
 
 
+# ---------------------------------------------------------------- live web page
+def mqtt_text(s):
+    b = s.encode()
+    return len(b).to_bytes(2, "big") + b
+
+
+def mqtt_packet(kind, body):
+    size, n = bytearray(), len(body)
+    while True:
+        n, digit = n >> 7, n & 127
+        size.append(digit | (128 if n else 0))
+        if not n:
+            return bytes([kind]) + bytes(size) + body
+
+
+def tls_context():
+    ctx = ssl.create_default_context()
+    try:                         # Windows can lack a root certificate; Blender ships a full set
+        import certifi
+        ctx.load_verify_locations(certifi.where())
+    except (ImportError, OSError):
+        pass
+    return ctx
+
+
+class Broadcast(threading.Thread):
+    """Sends the newest state of the walk to the relay (MQTT 3.1.1, send only). No bpy use here."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.status = "connecting"
+        self.fresh = threading.Condition()
+        self.state, self.last = None, False
+
+    def give(self, state, last=False):
+        with self.fresh:
+            if self.state and "pts" in self.state and "pts" not in state:
+                state = {**state, "pts": self.state["pts"]}      # never drop unsent readings
+            self.state, self.last = state, self.last or last
+            self.fresh.notify()
+
+    def connect(self):
+        raw = socket.create_connection(RELAY, timeout=8)
+        try:
+            s = tls_context().wrap_socket(raw, server_hostname=RELAY[0])
+            s.sendall(mqtt_packet(0x10, mqtt_text("MQTT") + bytes([4, 2, 0, 60])
+                                  + mqtt_text(f"aptwifi{random.getrandbits(48):x}")))
+            ack = b""
+            while len(ack) < 4:
+                got = s.recv(4 - len(ack))
+                if not got:
+                    raise OSError("relay closed the connection")
+                ack += got
+            if ack[0] != 0x20 or ack[3]:
+                raise OSError("relay refused the connection")
+            return s
+        except BaseException:
+            raw.close()
+            raise
+
+    def run(self):
+        sock, give_up = None, None
+        while True:
+            with self.fresh:
+                if self.state is None:
+                    if self.last:
+                        break
+                    self.fresh.wait(1)
+                state, self.state, last = self.state, None, self.last
+            if state is None:
+                continue
+            try:
+                if sock is None:
+                    sock = self.connect()
+                sock.sendall(mqtt_packet(0x30, mqtt_text(TOPIC) + json.dumps(state, separators=(",", ":")).encode()))
+                self.status = "live"
+            except OSError as err:
+                self.status = f"no connection, retrying ({type(err).__name__})"
+                if sock:
+                    sock.close()
+                sock = None
+                give_up = give_up or (time.time() + 20 if last else None)
+                if give_up and time.time() > give_up:
+                    break
+                with self.fresh:                   # keep it, unless something newer arrived
+                    self.state = self.state or state
+                time.sleep(2)
+        self.status = "off"
+        if sock:
+            try:
+                sock.sendall(b"\xe0\x00")
+                sock.close()
+            except OSError:
+                pass
+
+
+def share(p, state, pos=None, last=False):
+    """Hand the walk so far to the web page: position twice a second, all readings once a second."""
+    now = time.time()
+    if live.web is None or not last and now - live.web_at < 0.45:
+        return
+    live.web_at = now
+    out = {"v": 1, "walk": live.started, "state": state, "test": p.position_source == "SIM"}
+    if pos:
+        out["pos"] = [round(v, 2) for v in pos]
+    for name, kind in (("q", "QUALITY"), ("s", "STRENGTH")):
+        if kind in live.latest:
+            out[name] = round(live.latest[kind])
+    if last or now - live.web_full > 0.95:
+        live.web_full = now
+        every = live.samples[live.base:] + placed(p)
+        out["pts"] = {}
+        for name, kind, step in (("quality", "QUALITY", 2), ("strength", "STRENGTH", 1)):
+            picked = [(x, y, v) for x, y, v, k in every if k == kind][::step][-3000:]
+            out["pts"][name] = [n for x, y, v in picked for n in (round(x, 2), round(y, 2), round(v))]
+    live.web.give(out, last)
+
+
 # ---------------------------------------------------------------- lining up
 # The phone's axes depend on how it was held when tracking started, so nothing is assumed about them.
 # Two facts are enough: the first walk runs straight down the hall, and every room is on one side of it.
@@ -556,6 +681,8 @@ def tick():
                     live.current.append((*raw[:3], value, kind))
         elif now - raw[3] > 10:
             autosave()
+    moving = p.position_source == "SIM" or (raw and now - raw[3] < STALE)
+    share(p, "walking" if pos else "lining up" if moving else "waiting", pos)
     if now - live.last_draw > 0.5:
         live.last_draw = now
         repaint()
@@ -564,6 +691,7 @@ def tick():
             if area.type == "VIEW_3D":
                 area.tag_redraw()
     if done:
+        end_share(p)
         live.running = False
         repaint()
         return None
@@ -589,7 +717,14 @@ def autosave():
         live.sig_status = f"Could not save walk: {err}"
 
 
+def end_share(p):
+    if live.web:
+        share(p, "finished", last=True)
+        live.web = None
+
+
 def stop():
+    end_share(getattr(bpy.context.scene, "wifi_map", None))
     autosave()
     live.running = False
     live.run_id += 1
@@ -618,6 +753,8 @@ class WifiMapSettings(bpy.types.PropertyGroup):
     sim_speed: FloatProperty(name="Walk speed", default=2.0, min=0.5, max=50)
     message: StringProperty()
     calibrated: BoolProperty()
+    share: BoolProperty(name="Show live on web page", default=True,
+                        description="Anyone with the page link sees your position and the map while you walk")
     show_settings: BoolProperty(name="Settings")
 
 
@@ -689,6 +826,7 @@ class WIFIMAP_OT_start(bpy.types.Operator):
         if live.source != p.position_source:    # never mix simulated and real readings
             live.samples.clear()
         live.source = p.position_source
+        live.base = len(live.samples)
         live.latest = {}
         live.sig_status = ""
         live.started = time.strftime("%Y-%m-%d_%H%M")
@@ -711,6 +849,10 @@ class WIFIMAP_OT_start(bpy.types.Operator):
                              args=(live.run_id, p.port)).start()
         if p.position_source == "FREED":
             threading.Thread(target=signal_worker, daemon=True, args=(live.run_id, p.port + 1)).start()
+        live.web_at = live.web_full = 0.0
+        if p.share:
+            live.web = Broadcast()
+            live.web.start()
         if not bpy.app.timers.is_registered(tick):
             bpy.app.timers.register(tick)
         return {"FINISHED"}
@@ -736,6 +878,7 @@ class WIFIMAP_OT_clear(bpy.types.Operator):
     def execute(self, context):
         live.samples.clear()
         live.current.clear()
+        live.base = 0
         repaint()
         return {"FINISHED"}
 
@@ -781,6 +924,7 @@ class WIFIMAP_PT_panel(bpy.types.Panel):
             info.separator()
         info.label(text=f"Position: {live.pos_status or 'off'}")
         info.label(text=f"Strength: {live.sig_status or 'off'}")
+        info.label(text=f"Web page: {live.web.status if live.web else 'off'}")
         count = len(live.samples) + len(live.current)
         now = []
         if "QUALITY" in live.latest:
@@ -792,6 +936,9 @@ class WIFIMAP_PT_panel(bpy.types.Panel):
         lay.row(align=True).prop(p, "show", expand=True)
         lay.label(text="Green smooth, red dropping out" if p.show == "QUALITY"
                   else f"Green {STRONG:.0f} strong, red {WEAK:.0f} weak")
+        tick_box = lay.row()
+        tick_box.enabled = not live.running
+        tick_box.prop(p, "share")
         row = lay.row(align=True)
         row.enabled = bool(count)
         row.operator("wifimap.save")
