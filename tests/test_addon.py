@@ -1,0 +1,140 @@
+"""Run with: pip install bpy numpy, then python tests/test_addon.py"""
+import json, math, socket, sys, threading, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import bpy
+import pathlib
+HERE = pathlib.Path(__file__).resolve().parent; sys.path.insert(0, str(HERE.parent / "blender"))
+import apartment_wifi_map as m
+bpy.ops.wm.read_factory_settings(use_empty=True)
+m.register()
+m.RELAY = ("127.0.0.1", 9)       # tests never touch the public relay
+S = bpy.context.scene; p = S.wifi_map; wm = bpy.context.window_manager
+
+# 1. simulated walk
+bpy.ops.wifimap.build(); bpy.ops.wifimap.build()
+assert len(bpy.data.collections["Apartment"].objects) == 1+len(m.WALLS)+len(m._WINDOWS)+len(m.FIXED)+3
+for k in('Gateway','Phone','Start here'):
+    o=bpy.data.objects[k]
+    for c in list(o.users_collection): c.objects.unlink(o)
+p.position_source = "SIM"; p.sim_speed = 8; bpy.ops.wifimap.start()
+worst = 0
+assert all(bpy.data.objects[k].users_collection for k in('Gateway','Phone','Start here'))
+while m.live.running:
+    t = time.time(); m.tick(); worst = max(worst, time.time()-t); time.sleep(.02)
+n = len(m.live.samples); sig = [s[2] for s in m.live.samples]
+print("sim samples", n, "range", round(min(sig)), round(max(sig)), "slowest tick ms", round(worst*1000))
+assert n > 50
+sim_samples = list(m.live.samples)
+bpy.ops.wifimap.save(filepath="/tmp/r.csv"); assert len(open("/tmp/r.csv").readlines()) == n+1
+
+# 2. live path: mock gateway + fake phone with rotated, offset coordinates
+import urllib.request, urllib.error
+def send(v):
+    try: return urllib.request.urlopen(f"http://127.0.0.1:{p_port+1}/{v}",timeout=3).status
+    except urllib.error.HTTPError as e: return e.code
+assert m.parse_rssi("/-58")==-58 and m.parse_rssi("/?rssi=-61.0")==-61 and m.parse_rssi("/%2D58")==-58
+assert all(m.parse_rssi(x) is None for x in ("/","/abc","/-5","/-200","/../-58x"))
+def packet(x, y, z):
+    b = bytes([0xD1, 1]) + bytes(9) + b"".join(int(v*64000).to_bytes(3, "big", signed=True) for v in (x, y, z)) + bytes(8)
+    return b + bytes([(0x40 - sum(b)) & 0xFF])
+assert m.parse_freed(packet(1.5, -2.25, 1.4)) == (1.5, -2.25, 1.4)
+assert m.parse_freed(b"junk") is None
+import random
+from mathutils import Quaternion
+room=[*m.START]; mode={"origin":[0,0],"rot":Quaternion((1,0,0,0)),"off":True,"zero":False}
+def to_raw(x,y):      # any phone pose at the start: random 3D rotation, plus a bobbing height
+    if mode["zero"]: return (0,0,0)
+    from mathutils import Vector
+    return tuple(mode["rot"]@Vector((x-mode["origin"][0],y-mode["origin"][1],.12*math.sin(time.time()*3)+.03)))
+def pose(): q=Quaternion([random.gauss(0,1) for _ in range(4)]); q.normalize(); return q
+go=[True]
+def phone():
+    u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+    while go[0]:
+        if not mode["off"]: u.sendto(packet(*to_raw(*room)),("127.0.0.1",p_port))
+        time.sleep(1/30)
+p_port = 40123
+def spin(sec):
+    e = time.time()+sec
+    while time.time() < e: m.tick(); time.sleep(.05)
+bpy.ops.wifimap.clear()
+p.position_source = "FREED"; p.port = p_port
+threading.Thread(target=phone, daemon=True).start()
+bpy.ops.wifimap.start(); spin(1)
+ph=bpy.data.objects["Phone"].location
+def walk(*pts, v=5.0):
+    for q in pts:
+        a=tuple(room); n=max(1,int(math.dist(a,q)/v/.05))
+        for i in range(1,n+1): room[:]=(a[0]+(q[0]-a[0])*i/n,a[1]+(q[1]-a[1])*i/n); m.tick(); time.sleep(.05)
+def begin(**k):     # tap Start on the phone at the front door
+    mode["off"]=True; spin(.3); room[:]=m.START; mode.update(origin=[*m.START],**k); mode["off"]=False
+def check(where,tag):
+    spin(.4); e=math.dist(ph[:2],where); print(tag,"error m",round(e,3),"|",p.message); assert e<.25
+begin(zero=True); spin(1); assert "not running" in p.message; mode["zero"]=False
+spin(3.6); assert "Walk straight" in p.message, p.message
+walk(m.HALL_END); spin(.3); assert m.live.settled
+walk(m._pt(-2.55,2.95),m._pt(1,2.95)); check(m._pt(1,2.95),"normal")
+mode["off"]=True; spin(2.5); mode["off"]=False; walk(m._pt(2,3.5)); check(m._pt(2,3.5),"after Wi-Fi dropout"); assert m.live.session==m.live.handled and m.live.settled
+assert "Waiting" in m.live.sig_status, m.live.sig_status
+import concurrent.futures as cf
+ex=cf.ThreadPoolExecutor(2); f1=ex.submit(send,"-57"); spin(.6); f2=ex.submit(send,"junk"); spin(.6); print("replies",f1.result(),f2.result()); assert (f1.result(),f2.result())==(200,400)
+for _ in range(3): ex.submit(send,"-57"); spin(.5)
+print("signal:",m.live.sig_status); assert m.live.sig_status.startswith("Receiving")
+k1=len(m.live.current); kinds={q[4] for q in m.live.current}; print("kinds in one walk",kinds); assert kinds=={"QUALITY","STRENGTH"}; assert {q[3] for q in m.live.current if q[4]=="STRENGTH"}=={-57}
+begin(rot=pose()); spin(3.6); assert len(m.live.samples)>=k1-2, "first session kept"
+walk(m.HALL_END); walk(m._pt(-2.55,-.1),m._pt(-1.6,-.1),m._pt(-1.6,-1),m._pt(.3,-4),v=2.5); check(m._pt(.3,-4),"random pose 1, bedroom")
+begin(rot=pose()); spin(3.6); walk(m._pt(-2.55,-2.0)); walk(m._pt(-2.55,2.95),m._pt(1,2.95),v=2.5); check(m._pt(1,2.95),"random pose 2, turned back early")
+xs=[q[0] for q in m.live.samples+m.placed(p)]; print("readings",len(xs)); assert min(xs)>m.START[0]-.4
+go[0] = False; spin(4.5); k2 = len(m.live.current); spin(2)
+print("phone gone:", m.live.pos_status); assert len(m.live.current) == k2 and "front door" in p.message
+bpy.ops.wifimap.stop()
+bpy.ops.wm.save_as_mainfile(filepath="/tmp/t.blend")
+
+# 2b. no password at all: Start must just work, and a rough patch must show as weak
+go[0]=True; lossy=[False]; mode.update(rot=pose(),off=True)
+def phone2():
+    u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); n=0
+    while go[0]:
+        n+=1
+        if not mode["off"] and not (lossy[0] and n%18): u.sendto(packet(*to_raw(*room)),("127.0.0.1",p_port))
+        time.sleep(1/30)
+threading.Thread(target=phone2,daemon=True).start()
+bpy.ops.wifimap.start(); n0=len(m.live.samples); spin(.5)
+begin(); spin(3.6); walk(m.HALL_END); walk(m._pt(-2.55,2.95),m._pt(1,2.95),v=3); spin(1.5); good=m.live.latest["QUALITY"]
+lossy[0]=True; walk(m._pt(3,2.95),v=.8); spin(1); bad=m.live.latest["QUALITY"]; lossy[0]=False
+check(m._pt(3,2.95),"no password"); print("quality good/bad",round(good),round(bad),"readings",len(m.live.current)); assert good>75 and bad<45
+go[0]=False; bpy.ops.wifimap.stop(); assert not any(q[3]=="STRENGTH" for q in m.live.samples[n0:]); 
+# 2c. replay the real walk from 12/24 through the real code
+import json
+real=json.load(open(HERE / "walk_data.json"))["current"]
+L=m.live; L.source="FREED"; p.show="QUALITY"; L.samples=[]; L.current=[]; L.session,L.handled=9,9; L.live_since=1; L.origin=real[0][:3]; L.far=0; L.settled=False; L.hall=L.side=None; L.side_reach=0; p.calibrated=False; 
+for q in real[:-20]: m.follow(p,(*q[:3],0),1e9); L.current.append((*q,"QUALITY"))
+pts=m.placed(p); print("real walk: placed",len(pts),"of",len(L.current)); assert len(pts)==len(L.current)
+f=max(pts,key=lambda q:q[0]); k=min(pts,key=lambda q:q[1]); print("farthest into living room (ft from its hall wall)",round((f[0]-m._pt(-1.7,0)[0])*3.28,1),"| kitchen end wall gap ft",round((k[1]-m._pt(0,-5.06)[1])*3.28,1))
+bad=[q for q in pts if not any(a-.05<=q[0]<=c+.05 and b-.05<=q[1]<=d+.05 for a,b,c,d in m.ROOMS)]; print("points outside any room",len(bad))
+sim_samples=pts; L.current=[]; phone_at=pts[-1]
+
+# 3. each walk gets its own file, even without closing Blender
+import csv, glob, os, tempfile
+d=tempfile.mkdtemp(); L.samples=[]; L.current=[]; L.origin=None; bpy.ops.wm.save_as_mainfile(filepath=d+"/a.blend"); p.share=False
+for v in (10,20):
+    bpy.ops.wifimap.start(); L.started=f"walk{v}"; L.samples+=[(1,1,v,"QUALITY")]*3; L.saved=False; bpy.ops.wifimap.stop()
+got=[{r[2] for r in list(csv.reader(open(f)))[1:]} for f in sorted(glob.glob(d+"/*.csv"))]; print("files hold",got); assert got==[{"10"},{"20"}]
+bpy.ops.wifimap.save(filepath=d+"/all.csv"); assert len(open(d+"/all.csv").readlines())==7, "manual save still holds everything"
+
+# 4. a crooked start is straightened by the walls, live and in the saved file
+def outside(pts): return sum(not any(a-.1<=x<=c+.1 and b-.1<=y<=e+.1 for a,b,c,e in m.ROOMS) for x,y in pts)
+start=[q for q in real[:-20]]; a=math.radians(-5)
+L.samples=[]; L.base=0; L.started="crooked"; L.source="FREED"; L.session,L.handled=11,11; L.live_since=1; L.origin=real[0][:3]; L.far=0; L.settled=False; L.hall=L.side=None; L.side_reach=0; L.fix=(0.,0.,0.); L.fixed_at=0; L.current=[]; p.calibrated=False
+for q in start: m.follow(p,(*q[:3],0),1e9); L.current.append((*q,"QUALITY"))
+s_=L.side; hl=L.hall; L.hall=tuple(math.cos(a)*u+math.sin(a)*w for u,w in zip(hl,s_)); L.side=tuple(math.cos(a)*w-math.sin(a)*u for u,w in zip(hl,s_))
+U=m.unfixed(p); tilted=(L.hall,L.side); L.hall,L.side=hl,s_; true=m.unfixed(p); L.hall,L.side=tilted
+gap=lambda X: sum(math.dist(x[:2],y) for x,y in zip(X,true))/len(true)
+m.refit(p); t=time.time()
+while L.fitting and time.time()-t<20: time.sleep(.05)
+print("crooked start: average error m",round(gap(U),2),"->",round(gap(m.placed(p)),2),"fix",[round(v,2) for v in L.fix]); assert gap(U)>.3 and gap(m.placed(p))<.2
+after=outside([q[:2] for q in m.placed(p)])
+L.saved=False; m.autosave(); assert outside([(float(r[0]),float(r[1])) for r in list(csv.reader(open(d+"/wifi_walk_crooked.csv")))[1:]])==after
+fix=L.fix; bpy.ops.wifimap.start(); assert L.fix==(0,0,0) and not L.current; bpy.ops.wifimap.stop()
+assert m.fit_walls([(1,1)]*50)==(0,0,0)
+m.unregister(); print("ALL OK")

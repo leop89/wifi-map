@@ -17,10 +17,29 @@ The page updates by itself while someone is walking; leave it open. Blender send
 
 ## What's here
 
-| File | Purpose |
+| Path | Purpose |
 |---|---|
-| `index.html` | The web page, with the readings built in |
-| `data/` | Raw readings: position in metres and the measured value |
+| `index.html` | The web page, built from the files below. Don't edit it by hand |
+| `data/` | One file per walk: position in metres and the measured value |
+| `page/` | Page template, floor plan and the build script |
 | `blender/apartment_wifi_map.py` | Blender 5 add-on that records a walk and colours the floor live |
+| `tests/` | Checks for the add-on and the page |
 
 The add-on receives position from an iPhone app that sends FreeD tracking data. Signal strength comes from an Apple Shortcut that sends each reading to the PC.
+
+Phone tracking drifts, so the add-on turns and shifts each path slightly until it stays inside the rooms and goes through doorways. Measured values are never changed.
+
+## Add a walk
+
+1. Copy the `wifi_walk_*.csv` that Blender saved into `data/`.
+2. Run `python page/build.py`.
+3. Commit and push. The page updates about a minute later.
+
+If the floor plan in the add-on changes, run `python page/layout.py` first.
+
+## Tests
+
+```
+python tests/test_addon.py                 # needs: pip install bpy numpy
+cd tests && npm install && python test_page.py   # needs: pip install playwright && playwright install chromium
+```

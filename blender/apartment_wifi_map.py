@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Apartment WiFi Map",
     "author": "Built with Claude",
-    "version": (1, 0, 0),
+    "version": (1, 1, 0),
     "blender": (5, 0, 0),
     "location": "3D View > Sidebar (N) > WiFi Map",
     "description": "Live Wi-Fi heat map from iPhone position and signal strength",
@@ -119,6 +119,10 @@ class Live:
         self.side_reach = 0.0
         self.settled = False
         self.current = []        # this session: (raw x, y, z, dBm), placed on the map when drawn
+        self.fix = (0.0, 0.0, 0.0)       # small turn (degrees) and shift (m) that fits this session to the walls
+        self.fixed_at = 0        # readings in the session when it was last fitted
+        self.fitting = False
+        self.fit_id = 0
         self.last_seen = 0.0
         self.arrivals = collections.deque(maxlen=400)   # when each position packet came in
         self.source = ""         # real or simulated readings
@@ -581,13 +585,117 @@ def learn_side(raw):
         live.side_reach, live.side = math.hypot(*r), unit(r)
 
 
-def to_room(p, raw):
+def to_room(p, raw, fix=None):
     """Phone coordinates -> apartment coordinates."""
     v = [a - b for a, b in zip(raw, live.origin)]
     along = dot(v, live.hall)
     across = dot(v, live.side) if live.side else 0.0
     ux, uy = unit((HALL_END[0] - START[0], HALL_END[1] - START[1]))
-    return START[0] + ux * along - uy * across, START[1] + uy * along + ux * across
+    x, y = START[0] + ux * along - uy * across, START[1] + uy * along + ux * across
+    return nudge([(x, y)], live.fix if fix is None else fix)[0]
+
+
+# The hall direction and the starting spot are only roughly right, so the path is turned and shifted slightly
+# until it stays inside the rooms and goes through doorways, not walls.
+def nudge(points, fix):
+    t = math.radians(fix[0])
+    c, s = math.cos(t), math.sin(t)
+    out = []
+    for x, y in points:
+        x, y = x - START[0], y - START[1]
+        out.append((c * x - s * y + START[0] + fix[1], s * x + c * y + START[1] + fix[2]))
+    return out
+
+
+def misfit(path, joined, fix, leg=0):
+    """How badly a path fits the apartment. path: N x 2 array, joined: which points follow on from the last,
+    leg: how many of the first points are the walk to the end of the kitchen."""
+    q = _nudge_array(path, fix)
+    dx = np.maximum(np.maximum(_R[:, 0] - q[:, None, 0], q[:, None, 0] - _R[:, 2]), 0)
+    dy = np.maximum(np.maximum(_R[:, 1] - q[:, None, 1], q[:, None, 1] - _R[:, 3]), 0)
+    away = np.hypot(dx, dy)
+    away[:leg, BEDROOM] = np.inf        # seen from the hall, a slightly turned path could pass for the bedroom
+    outside = away.min(1)
+    a, b = q[:-1][joined][:, None], q[1:][joined][:, None]
+    u, v = _W[None, :, :2], _W[None, :, 2:4]
+
+    def turn(p, q, r):
+        return (q[..., 0] - p[..., 0]) * (r[..., 1] - p[..., 1]) - (q[..., 1] - p[..., 1]) * (r[..., 0] - p[..., 0])
+    crossed = ((turn(a, b, u) * turn(a, b, v) < 0) & (turn(u, v, a) * turn(u, v, b) < 0)).sum()
+    return 400 * (outside ** 2).mean() + 0.05 * crossed + 0.004 * fix[0] ** 2 + fix[1] ** 2 + fix[2] ** 2
+
+
+def _nudge_array(path, fix):
+    t = math.radians(fix[0])
+    m = np.array([[math.cos(t), math.sin(t)], [-math.sin(t), math.cos(t)]])
+    return (path - START) @ m + START + fix[1:]
+
+
+def fit_walls(points):
+    """Best (turn, shift x, shift y) for a walked path. No bpy use, so it can run beside Blender."""
+    thin = []
+    for q in points:                    # one point every 4 inches is plenty, standing still counts once
+        if not thin or math.dist(q, thin[-1]) > 0.1:
+            thin.append(q)
+    if len(thin) < 20:
+        return (0.0, 0.0, 0.0)
+    path = np.array(thin)
+    joined = np.hypot(*np.diff(path, axis=0).T) < 0.8       # don't join across a gap in the readings
+    far, leg = 0.0, 0
+    for i, q in enumerate(thin):        # the first leg ends where the phone turns back
+        d = math.dist(q, START)
+        if d < far - 0.6:
+            break
+        if d > far:
+            far, leg = d, i + 1
+    if far < 6:                         # turned back early, so it says nothing about the kitchen
+        leg = 0
+
+    def cost(fix):
+        return misfit(path, joined, fix, leg)
+    best = min((cost(f), f) for f in ((a, x, y) for a in np.arange(-10, 10.1, 2.0)
+                                      for x in np.arange(-.6, .61, .2) for y in np.arange(-.6, .61, .2)))
+    for da, ds in ((1.0, 0.1), (0.5, 0.05), (0.25, 0.025)):
+        for _ in range(3):
+            c0, (a, x, y) = best
+            best = min([best] + [(cost(f), f) for f in ((a + i * da, x + j * ds, y + k * ds)
+                                                       for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1))])
+            if best[0] == c0:
+                break
+    return tuple(float(v) for v in best[1])
+
+
+def unfixed(p):
+    return [to_room(p, r, (0.0, 0.0, 0.0)) for r in live.current]
+
+
+def refit(p, wait=False):
+    """Fit this session to the walls: beside Blender during a walk, or right now at the end of one."""
+    if not p.calibrated or live.origin is None or not live.settled:
+        return
+    if wait:
+        if len(live.current) != live.fixed_at:
+            live.fixed_at, live.fix = len(live.current), fit_walls(unfixed(p))
+            live.fit_id += 1
+        return
+    if live.fitting or len(live.current) - live.fixed_at < 40:
+        return
+    live.fitting, live.fixed_at = True, len(live.current)
+    live.fit_id += 1
+    points, ticket = unfixed(p), live.fit_id
+
+    def work():
+        try:
+            fix = fit_walls(points)
+            if live.fit_id == ticket:       # not if the phone was started again meanwhile
+                live.fix = fix
+        finally:
+            live.fitting = False
+    threading.Thread(target=work, daemon=True).start()
+
+
+_R, _W = np.array(ROOMS), np.array(WALLS)
+BEDROOM = 7                    # its place in ROOMS
 
 
 def placed(p):
@@ -604,8 +712,11 @@ def placed(p):
 def follow(p, raw, now):
     """Work out where the phone is from the walk itself: front door first, then straight down the hall."""
     if live.handled != live.session:            # the phone was started again
+        refit(p, wait=True)
         live.samples += placed(p)
         live.current = []
+        live.fix, live.fixed_at = (0.0, 0.0, 0.0), 0
+        live.fit_id += 1
         live.handled, live.origin, live.far, live.settled = live.session, None, 0.0, False
         live.hall, live.side, live.side_reach = None, None, 0.0
         p.calibrated = False
@@ -681,6 +792,7 @@ def tick():
                     live.current.append((*raw[:3], value, kind))
         elif now - raw[3] > 10:
             autosave()
+        refit(p)
     moving = p.position_source == "SIM" or (raw and now - raw[3] < STALE)
     share(p, "walking" if pos else "lining up" if moving else "waiting", pos)
     if now - live.last_draw > 0.5:
@@ -698,12 +810,12 @@ def tick():
     return 0.1
 
 
-def write_csv(path):
+def write_csv(path, readings):
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["x_m", "y_m", "value", "kind"])
         w.writerows((round(x, 3), round(y, 3), round(v, 1), "quality_percent" if k == "QUALITY" else "signal_dbm")
-                    for x, y, v, k in live.samples + placed(bpy.context.scene.wifi_map))
+                    for x, y, v, k in readings)
 
 
 def autosave():
@@ -712,12 +824,17 @@ def autosave():
         return
     live.saved = True
     try:
-        write_csv(os.path.join(os.path.dirname(bpy.data.filepath), f"wifi_walk_{live.started}.csv"))
+        p = bpy.context.scene.wifi_map
+        refit(p, wait=True)
+        write_csv(os.path.join(os.path.dirname(bpy.data.filepath), f"wifi_walk_{live.started}.csv"),
+                  live.samples[live.base:] + placed(p))      # this walk only
     except OSError as err:
         live.sig_status = f"Could not save walk: {err}"
 
 
 def end_share(p):
+    if p is not None:
+        refit(p, wait=True)
     if live.web:
         share(p, "finished", last=True)
         live.web = None
@@ -730,6 +847,7 @@ def stop():
     live.run_id += 1
     live.samples += placed(bpy.context.scene.wifi_map)
     live.current = []
+    live.fix, live.fixed_at = (0.0, 0.0, 0.0), 0
 
 
 def lan_ip():
@@ -829,7 +947,7 @@ class WIFIMAP_OT_start(bpy.types.Operator):
         live.base = len(live.samples)
         live.latest = {}
         live.sig_status = ""
-        live.started = time.strftime("%Y-%m-%d_%H%M")
+        live.started = time.strftime("%Y-%m-%d_%H%M%S")
         if p.position_source == "SIM":
             p.show = "STRENGTH"
         live.arrivals.clear()
@@ -894,7 +1012,7 @@ class WIFIMAP_OT_save(bpy.types.Operator):
         return {"RUNNING_MODAL"}
 
     def execute(self, context):
-        write_csv(self.filepath)
+        write_csv(self.filepath, live.samples + placed(context.scene.wifi_map))
         return {"FINISHED"}
 
 
